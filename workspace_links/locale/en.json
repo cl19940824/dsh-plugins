@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace Links",
+    "description": "Register other local folders (code repo, design files, docs) as linked workspaces and open them in the sidebar.",
+    "detail": "docs/DETAIL.md"
+  }
+}

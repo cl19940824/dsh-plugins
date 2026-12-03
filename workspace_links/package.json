@@ -1,0 +1,30 @@
+{
+  "name": "dsh-workspace-links",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "工作区拓展：把代码目录、设计稿目录、文档仓库登记为关联工作区，一键在侧栏打开",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}

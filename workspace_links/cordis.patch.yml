@@ -1,0 +1,4 @@
+# dsh bundle patch：把 dsh-workspace-links 插入 profile 的层栈。
+- insert:
+    - id: dsh-workspace-links
+      name: 'dsh-workspace-links'
