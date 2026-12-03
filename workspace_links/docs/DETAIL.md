@@ -4,7 +4,7 @@
 
 ## 做什么
 
-- 侧栏底部新增「关联」按钮，打开面板登记本地目录；
+- 输入框工具栏（发送按钮左侧）新增「关联」按钮，打开面板登记本地目录；
 - 「加入侧栏」会把该目录注册成 DSH 的真实工作区（`workspaceRegistry.create`），
   GUI 通过 `workspace/follow` 流自动显示在左侧工作区列表里；
 - 宿主注册 `linked_workspaces` 工具（list/add/remove），并在系统提示词里列出已登记目录，
@@ -12,11 +12,13 @@
 
 ## 界面
 
-![侧栏「关联」按钮与面板](screenshots/workspace-links-panel.png)
+![输入框工具栏的「关联」入口](screenshots/composer-entry.png)
+
+![关联工作区面板](screenshots/workspace-links-panel.png)
 
 ## 典型用法
 
-1. 打开工作区「工作管理」，点侧栏底部「关联」；
+1. 打开工作区「工作管理」，点输入框工具栏的「关联」；
 2. 添加 `/Users/you/Code/MyApp`（类型：代码），点「加入侧栏」；
 3. 侧栏出现该目录 → 点它 → 新建会话，开始改代码；
 4. 回到「工作管理」工作区，需求/设计稿仍在原处，用绝对路径引用即可。

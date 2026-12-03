@@ -130,12 +130,24 @@ window.__ModuleLoader__.load({
       strokeWidth: 1.9, strokeLinecap: 'round', strokeLinejoin: 'round',
     }, h('path', { d: 'M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93' }), h('path', { d: 'M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07' }))
 
-    // ---------- 侧栏底部按钮 ----------
-    function FooterButton() {
+    // ---------- 输入框工具栏按钮 ----------
+    function ComposerLinkButton() {
+      const [hover, setHover] = useState(false)
       return h('button', {
         type: 'button',
-        style: styles.footerButton,
+        style: {
+          ...styles.footerButton,
+          height: 26,
+          padding: '0 8px',
+          gap: 5,
+          border: 'none',
+          background: hover ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
+          opacity: hover ? 1 : 0.78,
+          borderRadius: 'var(--dsw-radius-sm, 6px)',
+        },
         title: '关联工作区：把代码仓、设计稿、文档目录加入侧栏',
+        onMouseEnter: () => setHover(true),
+        onMouseLeave: () => setHover(false),
         onClick: () => setOpened(!opened),
       }, LINK_ICON, h('span', null, '关联'))
     }
@@ -266,8 +278,8 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('sidebar.footer.action', () =>
-          ctx.slots.register({ name: 'sidebar.footer.action', id: 'workspace-links', order: 40 }, FooterButton))
+        ctx.slots.inject('conversation.input.right', () =>
+          ctx.slots.register({ name: 'conversation.input.right', id: 'workspace-links', order: 30 }, ComposerLinkButton))
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register({ name: 'shell.overlay', id: 'workspace-links-panel', order: 800 }, Panel))
       },
