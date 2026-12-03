@@ -1,285 +1,303 @@
-/**
- * dsh-workspace-links —— 浏览器半边。
- *
- * 侧栏底部「关联」按钮 → 打开关联工作区面板：登记本地其它目录（代码仓 / 设计稿 /
- * 文档），一键把它们作为真实工作区加入 DSH 侧栏（宿主调 workspaceRegistry.create）。
- * 宿主半边还注册了 linked_workspaces 工具，Agent 可以查看/登记这些目录。
- */
+// DSH Workspace Links — client entry.
+// Registers the 关联 entry in the composer toolbar and the panel in shell.overlay.
 window.__ModuleLoader__.load({
   id: 'dsh-workspace-links',
-  factory: (require) => {
+  factory(require) {
     const React = require('react')
+    const { useState, useEffect } = React
     const h = React.createElement
-    const { useState, useEffect, useCallback } = React
 
-    const KIND_LABEL = { code: '代码', design: '设计稿', docs: '文档', data: '数据', other: '其它' }
-    const KIND_ORDER = ['code', 'design', 'docs', 'data', 'other']
-
-    // ---------- 状态（跨 slot 共享） ----------
-    let opened = false
+    // ---------------- module store ----------------
+    const state = {
+      open: false,
+      links: [],
+      loading: false,
+      error: null,
+      notice: null,
+      loaded: false,
+    }
     const listeners = new Set()
-    function setOpened(next) {
-      opened = next
-      for (const listener of listeners) listener()
-    }
-    function useOpened() {
-      const [value, setValue] = useState(opened)
+    const emit = () => listeners.forEach((fn) => fn({ ...state }))
+    const set = (patch) => { Object.assign(state, patch); emit() }
+    function useStore() {
+      const [snap, setSnap] = useState({ ...state })
       useEffect(() => {
-        const update = () => setValue(opened)
-        listeners.add(update)
-        return () => { listeners.delete(update) }
+        const fn = (s) => setSnap(s)
+        listeners.add(fn)
+        return () => listeners.delete(fn)
       }, [])
-      return value
+      return snap
     }
 
-    // ---------- 通信 ----------
+    // ---------------- transport ----------------
     function carrier() {
-      const transport = globalThis.__DSH_TRANSPORT__
-      if (transport !== undefined && typeof transport.fetch === 'function') {
-        return (url, init) => transport.fetch(url, init)
-      }
-      return (url, init) => globalThis.fetch(url, init)
+      const t = globalThis.__DSH_TRANSPORT__
+      if (t && typeof t.fetch === 'function') return t.fetch.bind(t)
+      return globalThis.fetch.bind(globalThis)
     }
-
+    function endpoint(action) {
+      return new URL(`plugin/workspace-links/${action}`, document.baseURI).toString()
+    }
+    function parseMaybe(s) {
+      try { return JSON.parse(s) } catch { return s }
+    }
     async function callApi(action, body) {
-      const url = new URL(`plugin/workspace-links/${action}`, document.baseURI).href
-      const init = body === undefined
-        ? { method: 'GET' }
-        : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-      const response = await carrier()(url, init)
-      let data
-      try {
-        data = await response.json()
-      } catch {
-        throw new Error(`请求失败：HTTP ${response.status}`)
+      const res = await carrier()(endpoint(action), {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      const text = await res.text()
+      const data = parseMaybe(text)
+      if (!res.ok) {
+        throw new Error(`请求失败（HTTP ${res.status}）${typeof data === 'string' ? `：${data}` : ''}`)
       }
-      if (data.ok === false) throw new Error(data.error ?? '请求失败')
-      if (!response.ok) throw new Error(`请求失败：HTTP ${response.status}`)
+      if (data && typeof data === 'object' && data.ok === false) {
+        throw new Error(String(data.error || '操作失败'))
+      }
       return data
     }
 
-    // ---------- 样式 ----------
-    const surface = 'var(--dsw-alias-bg-layer-1, #ffffff)'
-    const surface2 = 'var(--dsw-alias-bg-layer-2, #f4f5f7)'
-    const text = 'var(--dsw-alias-label-primary, #17181c)'
-    const border = 'var(--dsw-alias-border-l2, #e3e4e8)'
-    const accent = 'var(--dsw-alias-brand-primary, #2f6fed)'
-    const danger = 'var(--dsw-alias-state-error-primary, #d14343)'
+    async function refresh() {
+      set({ loading: true })
+      try {
+        const data = await callApi('list')
+        set({ loading: false, loaded: true, links: Array.isArray(data && data.links) ? data.links : [], error: null })
+      } catch (e) {
+        set({ loading: false, loaded: true, error: String((e && e.message) || e) })
+      }
+    }
 
+    // ---------------- styles ----------------
     const styles = {
-      card: {
-        position: 'fixed', inset: 0, zIndex: 2000, display: 'flex',
-        alignItems: 'center', justifyContent: 'center',
-        background: 'var(--dsw-alias-bg-mask-1, rgba(0,0,0,0.32))',
+      subtleButton: {
+        display: 'inline-flex', alignItems: 'center', gap: 4, height: 26, padding: '0 8px',
+        border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer',
+        fontSize: 12, borderRadius: 'var(--dsw-radius-sm, 6px)', opacity: 0.78,
+        fontFamily: 'inherit', whiteSpace: 'nowrap', flexShrink: 0,
       },
-      panel: {
-        width: 'min(620px, calc(100vw - 48px))', maxHeight: 'calc(100vh - 96px)',
-        display: 'flex', flexDirection: 'column', overflow: 'hidden',
-        background: surface, color: text, borderRadius: 'var(--dsw-radius-lg, 12px)',
-        border: `1px solid ${border}`, boxShadow: 'var(--dsw-shadow-lv3, 0 18px 48px rgba(0,0,0,0.22))',
+      chip: {
+        display: 'inline-flex', alignItems: 'center', gap: 4, height: 24, maxWidth: 170,
+        padding: '0 7px', border: 'none', cursor: 'pointer', fontFamily: 'inherit',
+        background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.12))',
+        color: 'inherit', borderRadius: 'var(--dsw-radius-sm, 6px)', fontSize: 12, opacity: 0.9,
       },
-      header: { display: 'flex', alignItems: 'center', gap: 8, padding: '14px 16px', borderBottom: `1px solid ${border}` },
-      title: { fontSize: 15, fontWeight: 600, flex: 1 },
-      close: { border: 'none', background: 'transparent', color: text, opacity: 0.6, cursor: 'pointer', fontSize: 18, lineHeight: 1 },
-      body: { padding: 16, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12 },
-      hint: { fontSize: 12, color: text, opacity: 0.62, lineHeight: 1.55 },
-      form: { display: 'flex', flexDirection: 'column', gap: 8, padding: 12, background: surface2, borderRadius: 'var(--dsw-radius-md, 8px)' },
-      row: { display: 'flex', gap: 8 },
+      chipText: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      overlay: {
+        position: 'fixed', inset: 0, zIndex: 4000, display: 'flex', alignItems: 'center',
+        justifyContent: 'center', background: 'var(--dsw-alias-bg-mask-1, rgba(22,24,26,0.46))',
+        padding: 24,
+      },
+      dialog: {
+        width: 'min(660px, 94vw)', maxHeight: '84vh', display: 'flex', flexDirection: 'column',
+        background: 'var(--dsw-alias-bg-layer-1, #17191c)',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.12))',
+        borderRadius: 'var(--dsw-radius-panel, 16px)',
+        boxShadow: 'var(--dsw-shadow-lv3, 0 16px 48px rgba(0,0,0,0.45))', overflow: 'hidden',
+      },
+      header: {
+        display: 'flex', alignItems: 'center', gap: 10, padding: '14px 18px',
+        borderBottom: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.1))',
+      },
+      title: { fontSize: 15, fontWeight: 600, color: 'inherit', margin: 0, flex: 1 },
+      iconButton: {
+        border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer',
+        fontSize: 18, lineHeight: 1, opacity: 0.7, padding: 4, borderRadius: 6, fontFamily: 'inherit',
+      },
+      body: { padding: '16px 18px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 16 },
+      hint: { margin: 0, fontSize: 12, lineHeight: 1.6, opacity: 0.62 },
+      form: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, alignItems: 'center' },
       input: {
-        flex: 1, minWidth: 0, height: 30, padding: '0 10px', fontSize: 13,
-        color: text, background: surface, border: `1px solid ${border}`,
-        borderRadius: 'var(--dsw-radius-sm, 6px)', outline: 'none',
+        boxSizing: 'border-box', width: '100%', height: 36, padding: '0 10px',
+        background: 'var(--dsw-alias-bg-base, #101214)',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.14))',
+        borderRadius: 'var(--dsw-radius-md, 8px)', color: 'inherit', fontSize: 13, fontFamily: 'inherit',
       },
       select: {
-        height: 30, fontSize: 13, color: text, background: surface,
-        border: `1px solid ${border}`, borderRadius: 'var(--dsw-radius-sm, 6px)',
+        boxSizing: 'border-box', width: '100%', height: 36, padding: '0 8px',
+        background: 'var(--dsw-alias-bg-base, #101214)',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.14))',
+        borderRadius: 'var(--dsw-radius-md, 8px)', color: 'inherit', fontSize: 13, fontFamily: 'inherit',
       },
-      primary: {
-        height: 30, padding: '0 12px', fontSize: 13, cursor: 'pointer',
-        color: 'var(--dsw-alias-label-primary-inverted, #ffffff)',
-        background: 'var(--dsw-alias-button-primary-fill, #2f6fed)', border: 'none',
-        borderRadius: 'var(--dsw-radius-sm, 6px)', whiteSpace: 'nowrap',
+      primaryButton: {
+        height: 34, padding: '0 14px', border: 'none',
+        background: 'var(--dsw-alias-button-primary-fill, #4d6bfe)',
+        color: 'var(--dsw-alias-label-primary-inverted, #fff)',
+        borderRadius: 'var(--dsw-radius-md, 8px)', cursor: 'pointer', fontSize: 13, fontWeight: 500, fontFamily: 'inherit',
       },
-      ghost: {
-        height: 28, padding: '0 10px', fontSize: 12, cursor: 'pointer', color: text,
-        background: 'transparent', border: `1px solid ${border}`,
-        borderRadius: 'var(--dsw-radius-sm, 6px)', whiteSpace: 'nowrap',
+      ghostButton: {
+        height: 30, padding: '0 10px', background: 'transparent',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.14))',
+        color: 'inherit', borderRadius: 'var(--dsw-radius-sm, 6px)', cursor: 'pointer',
+        fontSize: 12, fontFamily: 'inherit',
       },
-      ghostDanger: {
-        height: 28, padding: '0 10px', fontSize: 12, cursor: 'pointer', color: danger,
-        background: 'transparent', border: `1px solid ${border}`,
-        borderRadius: 'var(--dsw-radius-sm, 6px)', whiteSpace: 'nowrap',
+      list: { display: 'flex', flexDirection: 'column', gap: 8 },
+      item: {
+        display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px',
+        border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.1))',
+        borderRadius: 'var(--dsw-radius-md, 8px)',
+        background: 'var(--dsw-alias-bg-base, #101214)',
       },
-      item: { display: 'flex', alignItems: 'flex-start', gap: 10, padding: '10px 12px', border: `1px solid ${border}`, borderRadius: 'var(--dsw-radius-md, 8px)' },
-      itemMain: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 },
-      itemTitle: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 },
-      badge: { fontSize: 11, fontWeight: 500, padding: '1px 6px', borderRadius: 999, background: surface2, border: `1px solid ${border}`, opacity: 0.85 },
-      path: { fontSize: 12, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', opacity: 0.68, wordBreak: 'break-all' },
-      empty: { padding: '18px 0', textAlign: 'center', fontSize: 13, opacity: 0.55 },
-      error: { fontSize: 12, color: danger, whiteSpace: 'pre-wrap' },
-      footer: { padding: '10px 16px', borderTop: `1px solid ${border}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-      footerButton: {
-        display: 'inline-flex', alignItems: 'center', gap: 6, height: 30, padding: '0 10px',
-        fontSize: 12, cursor: 'pointer', color: text, background: 'transparent',
-        border: `1px solid ${border}`, borderRadius: 'var(--dsw-radius-sm, 6px)',
+      itemMain: { flex: 1, minWidth: 0 },
+      itemName: { fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 },
+      badge: {
+        fontSize: 11, opacity: 0.6, border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.14))',
+        borderRadius: 999, padding: '0 6px', lineHeight: '16px', flexShrink: 0,
       },
+      itemPath: {
+        marginTop: 4, fontSize: 12, opacity: 0.55, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      error: { margin: 0, fontSize: 12.5, color: 'var(--dsw-alias-state-error-primary, #f0857f)', lineHeight: 1.5 },
+      notice: { margin: 0, fontSize: 12.5, color: 'var(--dsw-alias-brand-primary, #7aa2ff)', lineHeight: 1.5 },
+      empty: { margin: 0, fontSize: 12.5, opacity: 0.55, lineHeight: 1.6 },
+      footer: {
+        padding: '12px 18px', borderTop: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.1))',
+        display: 'flex', alignItems: 'center', gap: 10,
+      },
+      count: { flex: 1, fontSize: 12, opacity: 0.5 },
     }
 
     const LINK_ICON = h('svg', {
-      width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-      strokeWidth: 1.9, strokeLinecap: 'round', strokeLinejoin: 'round',
-    }, h('path', { d: 'M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93' }), h('path', { d: 'M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07' }))
+      width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+    },
+      h('path', { d: 'M6.5 9.5l3-3' }),
+      h('path', { d: 'M7 4.5l1-1a2.5 2.5 0 013.5 3.5l-1 1' }),
+      h('path', { d: 'M9 11.5l-1 1A2.5 2.5 0 014.5 9l1-1' }))
 
-    // ---------- 输入框工具栏按钮 ----------
-    function ComposerLinkButton() {
-      const [hover, setHover] = useState(false)
-      return h('button', {
-        type: 'button',
-        style: {
-          ...styles.footerButton,
-          height: 26,
-          padding: '0 8px',
-          gap: 5,
-          border: 'none',
-          background: hover ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
-          opacity: hover ? 1 : 0.78,
-          borderRadius: 'var(--dsw-radius-sm, 6px)',
-        },
-        title: '关联工作区：把代码仓、设计稿、文档目录加入侧栏',
-        onMouseEnter: () => setHover(true),
-        onMouseLeave: () => setHover(false),
-        onClick: () => setOpened(!opened),
-      }, LINK_ICON, h('span', null, '关联'))
+    const FOLDER_ICON = h('svg', {
+      width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+    },
+      h('path', { d: 'M2 4.5A1.5 1.5 0 013.5 3h3l1.5 2H13a1 1 0 011 1v5.5a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 11.5z' }))
+
+    const CLOSE_ICON = h('svg', {
+      width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round',
+    },
+      h('path', { d: 'M4 4l8 8M12 4l-8 8' }))
+
+    const KINDS = [
+      { value: 'code', label: '代码' },
+      { value: 'design', label: '设计稿' },
+      { value: 'docs', label: '文档' },
+      { value: 'data', label: '数据' },
+      { value: 'other', label: '其他' },
+    ]
+    function kindLabel(k) {
+      const hit = KINDS.find((x) => x.value === k)
+      return hit ? hit.label : '其他'
     }
 
-    // ---------- 面板 ----------
+    // ---------------- composer entry ----------------
+    // Shows the linked folders right above the composer, plus the 关联 button.
+    function ComposerEntry() {
+      const snap = useStore()
+      useEffect(() => { if (!snap.loaded) refresh() }, [snap.loaded])
+      if (!snap.loaded) return null
+      const shown = snap.links.slice(0, 2)
+      const extra = snap.links.length - shown.length
+      const chips = []
+      for (const l of shown) {
+        chips.push(h('button', {
+          key: l.id,
+          type: 'button',
+          style: { ...styles.chip, marginRight: 4 },
+          title: `${l.path}\n点击管理联动文件夹`,
+          onClick: () => set({ open: true }),
+        }, FOLDER_ICON, h('span', { style: styles.chipText }, l.name)))
+      }
+      if (extra > 0) {
+        chips.push(h('button', {
+          key: 'more', type: 'button', style: { ...styles.chip, marginRight: 4 },
+          onClick: () => set({ open: true }),
+        }, `+${extra}`))
+      }
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center' } },
+        ...chips,
+        h('button', {
+          type: 'button', style: { ...styles.subtleButton, width: 26, padding: 0, justifyContent: 'center' },
+          title: snap.links.length ? '管理联动文件夹' : '把代码仓、设计稿、文档目录登记为联动文件夹',
+          onClick: () => set({ open: true }),
+        }, LINK_ICON))
+    }
+
+    // ---------------- panel ----------------
     function Panel() {
-      const visible = useOpened()
-      const [links, setLinks] = useState([])
-      const [loading, setLoading] = useState(false)
-      const [error, setError] = useState('')
-      const [notice, setNotice] = useState('')
-      const [form, setForm] = useState({ name: '', path: '', kind: 'code' })
+      const snap = useStore()
+      const [name, setName] = useState('')
+      const [path, setPath] = useState('')
+      const [kind, setKind] = useState('code')
       const [busy, setBusy] = useState(false)
+      useEffect(() => { if (snap.open) refresh() }, [snap.open])
 
-      const refresh = useCallback(async () => {
-        setLoading(true)
-        setError('')
-        try {
-          const data = await callApi('list')
-          setLinks(data.links ?? [])
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason))
-        } finally {
-          setLoading(false)
-        }
-      }, [])
+      if (!snap.open) return null
 
-      useEffect(() => {
-        if (visible) void refresh()
-      }, [visible, refresh])
-
-      if (!visible) return null
-
-      const submit = async () => {
-        setBusy(true)
-        setError('')
-        setNotice('')
-        try {
-          await callApi('add', form)
-          setForm({ name: '', path: '', kind: 'code' })
+      async function guard(fn) {
+        setBusy(true); set({ error: null, notice: null })
+        try { await fn() } catch (e) { set({ error: String((e && e.message) || e) }) }
+        finally { setBusy(false) }
+      }
+      async function add() {
+        await guard(async () => {
+          const d = await callApi('add', { name, path, kind })
+          if (d && d.existing) set({ notice: '这个目录已经在列表里了。' })
+          else set({ notice: `已加入：${d.link.name}` })
+          setName(''); setPath('')
           await refresh()
-          setNotice('已登记')
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason))
-        } finally {
-          setBusy(false)
-        }
+        })
       }
-
-      const open = async (link) => {
-        setBusy(true)
-        setError('')
-        setNotice('')
-        try {
-          const data = await callApi('open', { id: link.id })
-          setNotice(`已加入侧栏：${data.title ?? link.name}。在侧栏点它 → 新建会话，即可在该目录里工作。`)
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason))
-        } finally {
-          setBusy(false)
-        }
-      }
-
-      const remove = async (link) => {
-        if (!globalThis.confirm(`从关联列表移除「${link.name}」？目录本身不会被删除。`)) return
-        setBusy(true)
-        setError('')
-        setNotice('')
-        try {
+      async function remove(link) {
+        await guard(async () => {
           await callApi('remove', { id: link.id })
+          set({ notice: `已移除：${link.name}` })
           await refresh()
-        } catch (reason) {
-          setError(reason instanceof Error ? reason.message : String(reason))
-        } finally {
-          setBusy(false)
-        }
+        })
       }
 
-      const item = (link) => h('div', { key: link.id, style: styles.item },
+      const rows = snap.links.map((l) => h('div', { key: l.id, style: styles.item },
         h('div', { style: styles.itemMain },
-          h('div', { style: styles.itemTitle },
-            h('span', null, link.name),
-            h('span', { style: styles.badge }, KIND_LABEL[link.kind] ?? '其它')),
-          h('div', { style: styles.path, title: link.path }, link.path)),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-          h('button', { type: 'button', style: styles.primary, disabled: busy, onClick: () => void open(link) }, '加入侧栏'),
-          h('button', { type: 'button', style: styles.ghostDanger, disabled: busy, onClick: () => void remove(link) }, '移除')))
+          h('div', { style: styles.itemName },
+            h('span', null, l.name),
+            h('span', { style: styles.badge }, kindLabel(l.kind))),
+          h('div', { style: styles.itemPath, title: l.path }, l.path)),
+        h('button', {
+          type: 'button', style: styles.ghostButton, disabled: busy,
+          onClick: () => remove(l),
+        }, '移除')))
 
-      return h('div', { style: styles.card, onMouseDown: (event) => { if (event.target === event.currentTarget) setOpened(false) } },
-        h('div', { style: styles.panel },
+      return h('div', { style: styles.overlay, onClick: (e) => { if (e.target === e.currentTarget) set({ open: false }) } },
+        h('div', { style: styles.dialog },
           h('div', { style: styles.header },
-            h('div', { style: styles.title }, '关联工作区'),
-            h('button', { type: 'button', style: styles.close, onClick: () => setOpened(false) }, '×')),
+            h('h3', { style: styles.title }, '联动文件夹'),
+            h('button', { type: 'button', style: styles.iconButton, title: '关闭', onClick: () => set({ open: false }) }, CLOSE_ICON)),
           h('div', { style: styles.body },
-            h('div', { style: styles.hint },
-              '把本机其它目录（例如某个版本的代码仓、设计稿目录、文档仓库）登记进来。',
-              '「加入侧栏」后它会作为独立工作区出现在左侧；在那边新建会话就能写代码，',
-              '而当前工作区里的需求/设计稿决定要做什么 —— 两边用绝对路径互相引用即可。',
-              '「关联工作区」工具也已注册，Agent 能自己查这些目录。'),
+            h('p', { style: styles.hint },
+              '把本机其它目录（代码仓、设计稿、文档）登记为「联动文件夹」：它们会出现在输入框上方的联动标签里，Agent 也能从系统提示词里看到这些绝对路径。不会往左侧工作区列表里加任何东西。'),
+            snap.error ? h('p', { style: styles.error }, snap.error) : null,
+            snap.notice ? h('p', { style: styles.notice }, snap.notice) : null,
             h('div', { style: styles.form },
-              h('div', { style: styles.row },
-                h('input', {
-                  style: styles.input, placeholder: '显示名，例如 V12.0.0 代码',
-                  value: form.name, onChange: (event) => setForm({ ...form, name: event.target.value }),
-                }),
-                h('select', {
-                  style: styles.select, value: form.kind,
-                  onChange: (event) => setForm({ ...form, kind: event.target.value }),
-                }, KIND_ORDER.map((kind) => h('option', { key: kind, value: kind }, KIND_LABEL[kind])))),
-              h('div', { style: styles.row },
-                h('input', {
-                  style: styles.input, placeholder: '绝对路径，例如 /Users/you/Code/MyApp',
-                  value: form.path, onChange: (event) => setForm({ ...form, path: event.target.value }),
-                  onKeyDown: (event) => { if (event.key === 'Enter' && !busy) void submit() },
-                }),
-                h('button', { type: 'button', style: styles.primary, disabled: busy || form.path.trim() === '', onClick: () => void submit() }, '添加'))),
-            error !== '' ? h('div', { style: styles.error }, error) : null,
-            notice !== '' ? h('div', { style: { ...styles.hint, color: accent } }, notice) : null,
-            loading ? h('div', { style: styles.empty }, '加载中…') : null,
-            !loading && links.length === 0 ? h('div', { style: styles.empty }, '还没有关联目录。') : null,
-            links.map(item)),
+              h('input', { style: styles.input, placeholder: '显示名（可留空，取目录名）', value: name, onChange: (e) => setName(e.target.value) }),
+              h('input', { style: styles.input, placeholder: '绝对路径，如 /Users/you/Code/MyApp', value: path, onChange: (e) => setPath(e.target.value) })),
+            h('div', { style: styles.form },
+              h('select', { style: styles.select, value: kind, onChange: (e) => setKind(e.target.value) },
+                KINDS.map((k) => h('option', { key: k.value, value: k.value }, k.label))),
+              h('button', {
+                type: 'button', style: styles.primaryButton, disabled: busy || path.trim() === '',
+                onClick: add,
+              }, busy ? '处理中…' : '添加联动')),
+            h('div', { style: styles.list }, rows.length ? rows : h('p', { style: styles.empty }, '还没有联动文件夹。添加一个后，它会显示在输入框上方，点标签即可管理。'))),
           h('div', { style: styles.footer },
-            h('span', { style: { fontSize: 12, opacity: 0.6 } },
-              links.length === 0 ? '' : `共 ${links.length} 个关联`),
-            h('button', { type: 'button', style: styles.ghost, disabled: loading, onClick: () => void refresh() }, '刷新'))))
+            h('span', { style: styles.count }, `共 ${snap.links.length} 个联动文件夹`),
+            h('button', { type: 'button', style: styles.ghostButton, onClick: () => refresh() }, '刷新'))))
     }
 
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('conversation.input.right', () =>
-          ctx.slots.register({ name: 'conversation.input.right', id: 'workspace-links', order: 30 }, ComposerLinkButton))
+          ctx.slots.register({ name: 'conversation.input.right', id: 'workspace-links', order: 30 }, ComposerEntry))
         ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register({ name: 'shell.overlay', id: 'workspace-links-panel', order: 800 }, Panel))
       },

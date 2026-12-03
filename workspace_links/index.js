@@ -4,7 +4,7 @@
  * 作用：把「本机其它目录」（例如某个版本 V12.0.0 的代码仓、设计稿目录）
  * 登记为当前工作区的关联工作区，并让 DSH 真正把它们作为工作区打开：
  *  - 侧栏底部按钮 → 面板（client 半边）里添加/打开/删除关联；
- *  - 打开 = ctx.workspaceRegistry.create(path)，GUI 通过 workspace/follow 流自动出现；
+ *  - 只登记目录：不进左侧工作区列表，只用于提示词与输入框上方的标签；
  *  - Agent 侧注册工具 linked_workspaces（list/add/remove），并在系统提示里列出
  *    已关联目录，使当前会话知道「代码 / 设计稿 / 需求文档」分别在哪。
  */
@@ -227,15 +227,6 @@ export function apply(ctx) {
       const [removed] = links.splice(index, 1)
       await writeStore({ links })
       return { ok: true, removed: linkView(removed) }
-    })],
-    ['open', jsonHandler(async body => {
-      const { links } = await readStore()
-      const link = links.find(candidate => candidate.id === body.id)
-      if (link === undefined) throw new Error(`没有 id 为 ${String(body.id)} 的关联`)
-      const registry = ctx.get('workspaceRegistry')
-      if (registry === undefined) throw new Error('当前环境没有 workspaceRegistry，无法创建工作区')
-      const workspace = await registry.create(link.path)
-      return { ok: true, workspaceId: workspace.id, title: workspace.title, path: link.path }
     })],
   ]
   for (const [name, handler] of routes) {
