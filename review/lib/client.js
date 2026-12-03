@@ -499,6 +499,10 @@ window.__ModuleLoader__.load({
 					const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape : (s) => s;
 					const node = document.querySelector('[data-dsr-hunk="' + esc(id) + '"]');
 					if (node) node.scrollIntoView({ behavior: "smooth", block: "center" });
+					// scrollIntoView 会顺带滚动所有可滚祖先，包括文档本身；面板是 position:fixed
+					// 的，文档一旦被滚，整个外壳（含会话页头）会被顶到窗口最上面且回不来。
+					const se = document.scrollingElement;
+					if (se && se.scrollTop !== 0) se.scrollTop = 0;
 				}, 30);
 			};
 			const penIdxOf = (hunks, cur) => hunks.findIndex((hh) => cur && hh.id === cur.id);

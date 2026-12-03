@@ -1,0 +1,26 @@
+{
+  "name": "dsh-scroll-diag",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./scroll_diag.mjs",
+  "description": "临时诊断插件：采集右侧内容区滚动状态，定位会话页头被顶走的根因（定位完删除）",
+  "files": [
+    "scroll_diag.mjs",
+    "cordis.patch.yml",
+    "lib"
+  ],
+  "exports": {
+    ".": "./scroll_diag.mjs",
+    "./package.json": "./package.json",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

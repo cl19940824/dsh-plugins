@@ -1,0 +1,4 @@
+# dsh bundle patch: 临时诊断插件，定位完删掉。
+- insert:
+    - id: dsh-scroll-diag
+      name: 'dsh-scroll-diag'

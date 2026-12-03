@@ -1,6 +1,6 @@
 {
   "name": "dsh-review",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "main": "./review.mjs",
   "description": "dsh 待处理改动审查插件（host 半边 + Web 客户端半边）",

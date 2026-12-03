@@ -50,3 +50,23 @@ python3 ~/.dsh/skills/dsh-plugin-install/scripts/install_plugin.py ./chat_autosc
 - 吸底用的是启发式（可滚动元素 + 内容增长），极端自定义布局下可能把非聊天滚动区一起跟；
   若你用的是强自定义主题/布局，可能关闭更省心。
 - 只在「内容追加」时吸底；如果你手动把滚动区点到中间读文，它不会乱拉（仅当你在底部时才动）。
+
+## 1.1.0 修复：不再把整页顶上去
+
+早期实现用 `document.querySelectorAll("*")` 无差别收候选，只要 `overflow-y` 可滚就在底部附近
+吸底，导致两类翻车：
+
+1. **文档级容器被当成聊天区**：`html` / `body` / `#root` 只要多出几像素可滚高度，吸底就会把
+   整页钉到底部——表现就是「滚轮一动，会话页头被顶到窗口最上面，且回不来」。
+2. **flex 居中的滚动容器**：内核空会话（hero 阶段）的滚动区是
+   `justify-content:center` + `overflow-y:auto`。内容超高时溢出部分排在滚动原点**上方**，
+   `scrollTop` 永远滚不回去；吸底一拉，顶层内容就永久被挤出去。
+
+现在的处理：
+
+- `isDocumentLevel()` 把 `html` / `body` / `scrollingElement` / `#root`，以及**任何包住
+  `[class*="_frame"]` 的祖先**排除出候选集；
+- `isScrollable()` 跳过 `justify-content`/`align-content` 为 `center` 的滚动容器；
+- 新增**根滚动锁**：注入 `html,body{overscroll-behavior:none}` 掐断滚轮从内层到文档的链式
+  滚动，并在文档真被滚动时立刻把 `scrollTop` 归零；
+- 新增**上翻暂停**：在候选容器里向上滚，700ms 内不吸底，避免「刚往回滚就被拽回底部」。
