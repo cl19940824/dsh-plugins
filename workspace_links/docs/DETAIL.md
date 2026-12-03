@@ -10,6 +10,10 @@
 - 宿主注册 `linked_workspaces` 工具（list/add/remove），并在系统提示词里列出已登记目录，
   这样 Agent 在本工作区里就知道代码、设计稿、需求文档分别在哪个绝对路径。
 
+## 界面
+
+![侧栏「关联」按钮与面板](screenshots/workspace-links-panel.png)
+
 ## 典型用法
 
 1. 打开工作区「工作管理」，点侧栏底部「关联」；
