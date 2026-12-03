@@ -195,32 +195,38 @@ window.__ModuleLoader__.load({
     function ComposerEntry() {
       const snap = useStore()
       useEffect(() => { if (!snap.loaded) refresh() }, [snap.loaded])
-      if (!snap.loaded) return null
+
+      const open = () => set({ open: true })
+
+      if (!snap.loaded || snap.links.length === 0) {
+        return h('button', {
+          type: 'button',
+          style: { ...styles.subtleButton, gap: 5, padding: '0 9px' },
+          title: '把代码仓、设计稿、文档目录登记为联动文件夹',
+          onClick: open,
+        }, LINK_ICON, h('span', null, '关联'))
+      }
+
       const shown = snap.links.slice(0, 2)
       const extra = snap.links.length - shown.length
-      const chips = []
-      for (const l of shown) {
-        chips.push(h('button', {
-          key: l.id,
-          type: 'button',
-          style: { ...styles.chip, marginRight: 4 },
-          title: `${l.path}\n点击管理联动文件夹`,
-          onClick: () => set({ open: true }),
-        }, FOLDER_ICON, h('span', { style: styles.chipText }, l.name)))
-      }
+      const chips = shown.map((l) => h('button', {
+        key: l.id,
+        type: 'button',
+        style: { ...styles.chip, marginRight: 4 },
+        title: `${l.path}\n点击管理联动文件夹`,
+        onClick: open,
+      }, FOLDER_ICON, h('span', { style: styles.chipText }, l.name)))
       if (extra > 0) {
         chips.push(h('button', {
-          key: 'more', type: 'button', style: { ...styles.chip, marginRight: 4 },
-          onClick: () => set({ open: true }),
+          key: 'more', type: 'button', style: { ...styles.chip, marginRight: 4 }, title: '查看全部联动文件夹', onClick: open,
         }, `+${extra}`))
       }
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center' } },
-        ...chips,
-        h('button', {
-          type: 'button', style: { ...styles.subtleButton, width: 26, padding: 0, justifyContent: 'center' },
-          title: snap.links.length ? '管理联动文件夹' : '把代码仓、设计稿、文档目录登记为联动文件夹',
-          onClick: () => set({ open: true }),
-        }, LINK_ICON))
+      chips.push(h('button', {
+        key: 'add', type: 'button',
+        style: { ...styles.chip, width: 24, justifyContent: 'center', padding: 0, opacity: 0.6 },
+        title: '管理联动文件夹', onClick: open,
+      }, '+'))
+      return h('span', { style: { display: 'inline-flex', alignItems: 'center' } }, ...chips)
     }
 
     // ---------------- panel ----------------

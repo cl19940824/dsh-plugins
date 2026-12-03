@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "工作区拓展：把代码目录、设计稿目录、文档仓库登记为关联工作区，一键在侧栏打开",
+  "description": "联动文件夹：把代码仓/设计稿/文档目录登记为当前工作区的联动目录，输入框上方显示标签、Agent 可读路径；不会新增侧栏工作区",
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js",
