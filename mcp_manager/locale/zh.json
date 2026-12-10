@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP 服务面板",
+    "description": "在侧栏查看已接入的 MCP 服务：连接状态、地址与真实注册的工具清单，可一键探测与重连；新增服务仍走 profile 配置。",
+    "detail": "docs/DETAIL.md"
+  }
+}

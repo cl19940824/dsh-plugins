@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP Servers",
+    "description": "Inspect MCP servers connected to this runtime: connection status, endpoint and the tools actually registered; probe or reconnect in one click.",
+    "detail": "docs/DETAIL.md"
+  }
+}

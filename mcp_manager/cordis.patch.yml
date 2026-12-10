@@ -1,0 +1,6 @@
+# dsh bundle patch：把 dsh-mcp-manager-ui 插入 profile 的层栈。
+# 本插件是普通 npm 包（name 与包名一致），宿主半边 index.js 由 cordis 直接加载；
+# 浏览器半边 lib/client.js 由 package.json 的 dsh.client 自动发现，这里无需再声明。
+- insert:
+    - id: dsh-mcp-manager-ui
+      name: 'dsh-mcp-manager-ui'
