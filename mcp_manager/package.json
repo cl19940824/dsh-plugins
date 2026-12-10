@@ -1,9 +1,9 @@
 {
   "name": "dsh-mcp-manager-ui",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "MCP 服务器管理面板：在侧边栏查看当前已接入的 MCP 服务、连接状态与工具清单，可试跑、编辑配置与重连；令牌只以凭据引用写入配置，不落明文",
+  "description": "MCP 服务器管理面板：在侧边栏查看、添加、修改、删除 MCP 服务，可探测与重连；令牌写入本机凭据库，配置里只留 ${credential:REF} 引用",
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js",

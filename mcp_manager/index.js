@@ -124,7 +124,7 @@ function findServerUrl(configTexts, serverName) {
  * @param {Array} configTexts - 配置文本（补 URL）
  * @returns {Array} 服务列表
  */
-function listServers(manager, tools, configTexts) {
+function listServers(manager, tools, configTexts, storeServers = new Set()) {
   const views = typeof manager?.list === 'function' ? manager.list() : []
 
   // 先把真实注册的工具按服务名分组：`mcp__<server>__<tool>` → server → [tool]
@@ -154,14 +154,25 @@ function listServers(manager, tools, configTexts) {
   const managedServers = views.map(view => {
     const serverName = String(view?.name ?? '')
     const serverTools = (byServer.get(serverName) ?? []).sort((a, b) => a.name.localeCompare(b.name))
+    const source = registered.get(serverName)?.source ?? 'config'
+    // 面板自己那份原始配置（url/headers/命令）只有自建条目有；config 条目的地址从文本里捞
+    const raw = registered.get(serverName)?.raw
     return {
       name: serverName,
       configured: view?.configured !== false,
       status: normalizeStatus(view?.status),
-      url: findServerUrl(configTexts, serverName),
+      url: raw !== undefined ? (raw.url ?? (raw.command ? `${raw.command} ${(raw.args ?? []).join(' ')}`.trim() : '')) : findServerUrl(configTexts, serverName),
+      // 请求头只回引用模板（`Authorization: Bearer ${credential:XXX}`），不回展开后的明文
+      headers: raw?.headers ?? {},
+      command: raw?.command ?? '',
+      args: raw?.args ?? [],
+      transport: raw?.transport === 'stdio' ? 'stdio' : 'streamable-http',
       tools: serverTools,
       toolCount: serverTools.length,
       managed: true,
+      // source=store 表示这条是面板里添加的，可以在面板里改/删；config 的要改 cordis.patch.yml
+      source,
+      editable: source === 'store',
     }
   })
 
@@ -190,7 +201,26 @@ function listServers(manager, tools, configTexts) {
     })
   }
 
-  return [...managedServers, ...extra].sort((a, b) => a.name.localeCompare(b.name))
+  // 插件配置里声明、但登记失败的服务（多半是凭据没配 / URL 写错）：
+  // 这些不会出现在 mcpManager.list() 里，必须显式补进面板，否则用户只看到「空」。
+  const failed = []
+  for (const [serverName, reason] of configFailures) {
+    if (known.has(serverName)) continue
+    const source = registered.get(serverName)?.source ?? (storeServers.has(serverName) ? 'store' : 'config')
+    failed.push({
+      name: serverName,
+      configured: true,
+      status: { state: 'failed', label: '接管失败', ok: false, detail: reason },
+      url: findServerUrl(configTexts, serverName),
+      tools: [],
+      toolCount: 0,
+      managed: false,
+      source,
+      editable: source === 'store',
+    })
+  }
+
+  return [...managedServers, ...extra, ...failed].sort((a, b) => a.name.localeCompare(b.name))
 }
 
 /**
@@ -250,6 +280,25 @@ function normalizeStatus(status) {
   }
 }
 
+/**
+ * 给面板自建的条目补上原始配置（transport / headers / command / args）。
+ *
+ * 这些字段只在编辑时用得到，放进来是因为 `list()` 的 `McpManagedServerView`
+ * 本身不保存原始配置；`config` 来源的条目不需要（配置在 cordis.patch.yml 里）。
+ */
+function enrichFromStore(servers, store) {
+  for (const server of servers) {
+    if (server.editable !== true) continue
+    const raw = store.servers[server.name]
+    if (raw === undefined) continue
+    server.transport = raw.transport === 'stdio' ? 'stdio' : 'streamable-http'
+    server.headers = raw.headers ?? {}
+    server.command = raw.command ?? ''
+    server.args = Array.isArray(raw.args) ? raw.args : []
+  }
+  return servers
+}
+
 // ---------------------------------------------------------------------------
 // HTTP 工具
 // ---------------------------------------------------------------------------
@@ -302,7 +351,273 @@ async function probeWithTimeout(manager, serverName, timeoutMs = 20000) {
   }
 }
 
-export function apply(ctx) {
+// ---------------------------------------------------------------------------
+// 自建服务接管：把 `${credential:REF}` 模板解析成字面值后再登记进 mcpManager
+// ---------------------------------------------------------------------------
+
+/** 模板 token：`${credential:NAME}` —— 与 dsh-mcp-client 认的语法保持一致。 */
+const CREDENTIAL_TOKEN = /\$\{credential:([^}]+)\}/g
+
+/**
+ * 把一段配置字符串里的所有 `${credential:REF}` 换成 credentials 服务解析出的明文。
+ *
+ * 为什么不让 dsh-mcp-client 自己去解析：
+ *  `dsh-mcp-client` 的 `inject` 里没有 credentials，它只在构造 `McpTemplateBinding` 时
+ *  动态 `ctx.get('credentials')` 一次；实测在 profile 里 credentials 提供者明明 active，
+ *  它仍然拿到 undefined 并抛 `MCP credential templates require a credentials provider`，
+ *  导致整个 MCP 插件激活失败、界面里一个服务都看不到。
+ *  本插件 inject 了 credentials，apply 时服务一定已就绪，所以改由这里解析；
+ *  解析完交给 mcpManager 的是**字面值**，子实例里 refs 为空，自然绕开那道检查。
+ *
+ * @param value - 原始配置字符串（url / header 值）
+ * @param credentials - `ctx.credentials`，需已就绪
+ * @param where - 出错时提示用的配置位置
+ * @returns 解析后的字符串；没有模板时原样返回
+ * @throws 引用的凭据不存在时抛错，让配置问题在启动阶段就暴露，而不是连上再 401
+ */
+async function expandCredentialTemplates(value, credentials, where) {
+  if (typeof value !== 'string' || !value.includes('${credential:')) return value
+  const refs = [...value.matchAll(CREDENTIAL_TOKEN)].map(match => match[1])
+  // 一次性并发解析：同一 header 里可能引用多个凭据
+  const resolved = await Promise.all(refs.map(ref => credentials.resolve(ref)))
+  let index = 0
+  for (const ref of refs) {
+    const hit = resolved[index]
+    index += 1
+    if (hit === undefined || typeof hit.value !== 'string' || hit.value === '') {
+      throw new Error(`${where}: 凭据 ${ref} 未配置（${credentialsFileHint()}）`)
+    }
+  }
+  // 单遍替换：每遇到一个 token 就按序取下一个已解析值，避免解析值里本身含 `${` 被二次展开
+  const values = resolved.map(hit => hit.value)
+  let index2 = 0
+  return value.replace(CREDENTIAL_TOKEN, () => {
+    const replacement = values[index2] ?? ''
+    index2 += 1
+    return replacement
+  })
+}
+
+/** 缺凭据时给一句可操作提示（不打印真实值，避免把密钥写进日志）。 */
+function credentialFileHint() {
+  return '在 ~/.dsh/.credentials.yaml 的 refs 下补一行，或交给 credentials-local 的写接口'
+}
+
+// ---------------------------------------------------------------------------
+// 面板自建服务：持久化到 ~/.dsh/mcp-manager/servers.json
+// ---------------------------------------------------------------------------
+
+/**
+ * 面板「添加服务」写入的配置文件。
+ *
+ * 为什么不写 profile 的 cordis.patch.yml：那份文件是 dsh 的配置文件，
+ * 里面还有 dsh-mac 自动托管的一段，程序化改写容易和宿主互相覆盖；
+ * 本插件自己维护一份 JSON，既不碰宿主文件，也能做到「改完立刻生效不用重启」。
+ */
+const STORE_FILE = path.join(os.homedir(), '.dsh', 'mcp-manager', 'servers.json')
+
+/** 服务名校验：与 dsh-mcp-client 的 SERVER_NAME_PATTERN 保持一致。 */
+const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
+
+/** 当前已登记的服务名 → { dispose, source }；source 区分「配置文件声明」与「面板添加」。 */
+const registered = new Map()
+
+/**
+ * 读面板自建的服务器清单。
+ *
+ * 文件不存在 / JSON 坏了都返回空清单：面板是管理界面，不能因为一个坏文件
+ * 让整个插件激活失败（那样用户连界面都打不开，只能去翻日志）。
+ */
+function loadStore() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'))
+    if (parsed !== null && typeof parsed === 'object' && parsed.servers !== null && typeof parsed.servers === 'object') {
+      return { version: 1, servers: { ...parsed.servers } }
+    }
+  } catch {
+    // 读不到就当没有
+  }
+  return { version: 1, servers: {} }
+}
+
+/**
+ * 落盘面板自建的服务器清单。
+ *
+ * 走「临时文件 + rename」的原子写，并把权限收紧到 600 —— 条目里可能含
+ * 用户直接粘贴的明文令牌，不能让同机其他用户读到。
+ */
+function persistStore(store) {
+  fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true, mode: 0o700 })
+  const tempFile = `${STORE_FILE}.${process.pid}.tmp`
+  fs.writeFileSync(tempFile, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 })
+  fs.renameSync(tempFile, STORE_FILE)
+  try {
+    fs.chmodSync(STORE_FILE, 0o600)
+  } catch {
+    // 权限收紧失败不影响功能（例如某些挂载点不支持 chmod）
+  }
+}
+
+/**
+ * 把一条「插件配置里声明的 MCP 服务」登记进 mcpManager。
+ *
+ * 关键点：`mcpManager.register()` 会让服务进入 `mcpManager.list()`，
+ * 于是面板能显示状态、能探测、能重连 —— 这正是直接用 dsh-mcp-client 条目做不到的。
+ *
+ * @param ctx - 插件上下文（必须已注入 mcpManager / credentials）
+ * @param name - 服务名，对应工具前缀 `mcp__<name>__`
+ * @param raw - 配置里的原始条目（url/headers 里可含凭据模板）
+ */
+async function registerConfiguredServer(ctx, name, raw) {
+  const transport = raw.transport === 'stdio' ? 'stdio' : 'streamable-http'
+  const where = `servers.${name}`
+  // 只解析会参与连接的字段：manager 的 templatedStrings() 也只认 url 与 headers
+  const entry = { transport }
+  if (transport === 'stdio') {
+    entry.command = await expandCredentialTemplates(raw.command ?? '', ctx.credentials, `${where}.command`)
+    entry.args = Array.isArray(raw.args)
+      ? await Promise.all(raw.args.map((arg, i) => expandCredentialTemplates(arg, ctx.credentials, `${where}.args[${i}]`)))
+      : []
+    const env = {}
+    for (const [key, value] of Object.entries(raw.env ?? {})) {
+      env[key] = await expandCredentialTemplates(String(value), ctx.credentials, `${where}.env.${key}`)
+    }
+    entry.env = env
+    if (typeof raw.cwd === 'string') entry.cwd = raw.cwd
+  } else {
+    entry.url = await expandCredentialTemplates(raw.url ?? '', ctx.credentials, `${where}.url`)
+    const headers = {}
+    for (const [key, value] of Object.entries(raw.headers ?? {})) {
+      headers[key] = await expandCredentialTemplates(String(value), ctx.credentials, `${where}.headers.${key}`)
+    }
+    entry.headers = headers
+  }
+  // 可选调优项原样透传，没配就不传，交给 manager 的默认值
+  for (const key of ['toolCallTimeoutMs', 'startupTimeoutMs', 'closeTimeoutMs']) {
+    if (typeof raw[key] === 'number') entry[key] = raw[key]
+  }
+  if (raw.reconnect !== undefined) entry.reconnect = raw.reconnect
+
+  const dispose = ctx.mcpManager.register(name, entry)
+  // 登记表里留一份 disposer：面板「移除/修改」时要先撤掉旧登记再登记新的，
+  // 否则 mcpManager 会因为「server already configured or registered」直接拒绝。
+  const { __source, ...rawConfig } = raw
+  registered.set(name, { dispose, source: __source ?? 'config', raw: rawConfig })
+  ctx.logger?.info?.(`mcp-manager: 已接管 MCP 服务「${name}」(${transport})`)
+}
+
+/**
+ * 撤掉一个服务：先注销 mcpManager 登记，再从登记表里删除。
+ *
+ * `dispose()` 由 mcpManager 自己保证幂等，重复调用不会报错；
+ * 同时清掉「接管失败」记录，避免移除后还留着一行红字。
+ */
+function unregisterServer(ctx, name) {
+  const record = registered.get(name)
+  registered.delete(name)
+  configFailures.delete(name)
+  if (record === undefined) return
+  try {
+    record.dispose()
+  } catch (error) {
+    ctx.logger?.warn?.(`mcp-manager: 注销服务「${name}」时出错：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * 依次登记配置里声明的全部服务。
+ *
+ * 单个服务失败不阻断其它服务，也不阻断面板本身 —— 面板最有价值的时候
+ * 恰恰是某个服务连不上的时候。
+ */
+async function registerConfiguredServers(ctx, config) {
+  const servers = config?.servers
+  if (servers === undefined || servers === null || typeof servers !== 'object') return
+  for (const [name, raw] of Object.entries(servers)) {
+    try {
+      await registerConfiguredServer(ctx, name, { ...(raw ?? {}), __source: 'config' })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      ctx.logger?.warn?.(`mcp-manager: 接管 MCP 服务「${name}」失败：${message}`)
+      // 记在面板里，用户刷新就能看到原因，不用翻日志
+      configFailures.set(name, message)
+    }
+  }
+}
+
+/** 凭据引用名的合法字符集：与 dsh-credentials 的 REF_PATTERN 保持一致。 */
+const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * 把令牌写进本机凭据库（`~/.dsh/.credentials.yaml` 的 refs 段）。
+ *
+ * 走 `ctx.credentials.set()` 而不是自己拼 YAML：凭据文件由 credentials-local
+ * 独占管理（它带文件锁、原子写、变更通知），外部改写会和它互相覆盖。
+ *
+ * @param ctx - 插件上下文
+ * @param ref - 引用名，例如 `UNIKNOW_API_TOKEN`
+ * @param value - 令牌明文；传空串表示删除该引用
+ */
+async function writeCredential(ctx, ref, value) {
+  if (!CREDENTIAL_REF_PATTERN.test(ref)) {
+    throw new Error('凭据名不合法：只能是字母/数字/下划线，且不能以数字开头（例如 UNIKNOW_API_TOKEN）')
+  }
+  const service = ctx.credentials
+  if (service === undefined || typeof service.set !== 'function') {
+    throw new Error('当前没有可写的凭据提供者（credentials-local 未启用）')
+  }
+  if (value === '') {
+    if (typeof service.unset === 'function') await service.unset(ref)
+    return { ref, cleared: true }
+  }
+  await service.set(ref, value)
+  return { ref, cleared: false }
+}
+
+/** 读一个凭据的配置状态（只回 masked 预览，绝不回明文）。 */
+async function describeCredential(ctx, ref) {
+  const service = ctx.credentials
+  if (service === undefined || typeof service.describe !== 'function') return { configured: false }
+  if (!CREDENTIAL_REF_PATTERN.test(ref)) return { configured: false, invalid: true }
+  return await service.describe(ref)
+}
+
+/**
+ * 过滤界面提交的键值表：丢掉空 key 和空 value。
+ *
+ * 空的安全头会让不少 MCP 服务直接 400，所以宁可当作「用户没填」。
+ */
+function filterObject(source) {
+  const out = {}
+  if (source === null || typeof source !== 'object') return out
+  for (const [key, value] of Object.entries(source)) {
+    const k = String(key ?? '').trim()
+    const v = String(value ?? '').trim()
+    if (k !== '' && v !== '') out[k] = v
+  }
+  return out
+}
+
+/** 登记失败的服务名 → 失败原因；面板会把这些原因一并展示。 */
+const configFailures = new Map()
+
+export async function apply(ctx, config) {
+  // 先登记配置里的服务：面板一打开就应该能看到真实状态
+  await registerConfiguredServers(ctx, config)
+
+  // 再登记面板自建的服务：同名时以配置文件为准（配置是工程化的、可进版本库）
+  let store = loadStore()
+  for (const [name, raw] of Object.entries(store.servers)) {
+    if (registered.has(name)) continue
+    try {
+      await registerConfiguredServer(ctx, name, { ...raw, __source: 'store' })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      ctx.logger?.warn?.(`mcp-manager: 接管自建服务「${name}」失败：${message}`)
+      configFailures.set(name, message)
+    }
+  }
+
   // 配置文本只读一次缓存起来：探测/重连不频繁，没必要每次重读磁盘
   let configTexts = []
   const reloadConfig = () => {
@@ -315,13 +630,23 @@ export function apply(ctx) {
     name: 'mcp_servers',
     description:
       '管理当前会话可用的 MCP 服务：action=list 列出已接入的 MCP 服务、连接状态与工具清单；' +
-      'action=probe 需给 name，对指定服务做一次真实握手探测；action=restart 需给 name，重建连接。' +
+      'action=probe 需给 name，对指定服务做一次真实握手探测；action=restart 需给 name，重建连接；' +
+      'action=add 需给 name 与 url（或 command），把新服务登记到位并持久化；action=remove 需给 name，' +
+      '移除面板自建的服务；action=set_credential 需给 credentialRef 与 credentialValue，把令牌写进本机凭据库；' +
+      'action=credential_status 需给 credentialRef，只回是否已配置与掩码预览。' +
       '当模型怀疑「某个 MCP 工具不可用」时，先用它确认连接状态。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'probe', 'restart'], description: '操作类型' },
-        name: { type: 'string', description: 'probe/restart 时的服务名（即 mcp__<name>__ 里的 name）' },
+        action: { type: 'string', enum: ['list', 'probe', 'restart', 'add', 'remove', 'set_credential', 'credential_status'], description: '操作类型' },
+        name: { type: 'string', description: 'probe/restart/remove 时的服务名；add 时的新服务名（即 mcp__<name>__ 里的 name）' },
+        transport: { type: 'string', enum: ['streamable-http', 'stdio'], description: 'add 时使用，默认 streamable-http' },
+        url: { type: 'string', description: 'add 且为 streamable-http 时的服务地址' },
+        headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'add 时的请求头，值可写 ${credential:REF}' },
+        command: { type: 'string', description: 'add 且为 stdio 时的启动命令' },
+        args: { type: 'array', items: { type: 'string' }, description: 'add 且为 stdio 时的参数' },
+        credentialRef: { type: 'string', description: 'set_credential/credential_status 时的凭据名，如 UNIKNOW_API_TOKEN' },
+        credentialValue: { type: 'string', description: 'set_credential 时的令牌明文；空串表示删除该凭据' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -335,16 +660,23 @@ export function apply(ctx) {
     async execute(args) {
       if (args.action === 'list') {
         reloadConfig()
-        const servers = listServers(ctx.mcpManager, ctx.tools, configTexts)
+        const servers = enrichFromStore(
+          listServers(ctx.mcpManager, ctx.tools, configTexts, new Set(Object.keys(store.servers))),
+          store,
+        )
         return {
+          // 工具输出必须是「无损 JSON」：显式带上 null，避免 undefined 字段被校验器拒绝
           servers: servers.map(s => ({
             name: s.name,
-            configured: s.configured,
+            configured: s.configured === true,
             state: s.status.state,
             label: s.status.label,
-            detail: s.status.detail,
-            managed: s.managed,
-            url: s.url,
+            detail: s.status.detail ?? '',
+            managed: s.managed === true,
+            source: s.source ?? 'config',
+            transport: s.transport ?? 'streamable-http',
+            url: s.url ?? '',
+            headers: s.headers ?? {},
             tools: s.tools.map(t => t.name),
           })),
         }
@@ -367,6 +699,61 @@ export function apply(ctx) {
         await ctx.mcpManager.restart(serverName)
         return { ok: true, name: serverName }
       }
+      if (args.action === 'add') {
+        const serverName = String(args.name ?? '').trim()
+        if (!SERVER_NAME_PATTERN.test(serverName)) {
+          throw new Error('服务名不合法：只能是 1–32 位字母、数字、下划线或短横线')
+        }
+        const transport = args.transport === 'stdio' ? 'stdio' : 'streamable-http'
+        const raw = { transport, __source: 'store' }
+        if (transport === 'stdio') {
+          raw.command = String(args.command ?? '').trim()
+          if (raw.command === '') throw new Error('stdio 传输必须给 command')
+          raw.args = Array.isArray(args.args) ? args.args.map(String) : []
+        } else {
+          raw.url = String(args.url ?? '').trim()
+          if (!/^https?:\/\//i.test(raw.url)) throw new Error('url 必须以 http:// 或 https:// 开头')
+          raw.headers = filterObject(args.headers)
+        }
+        // 同名先注销：mcpManager 不接受重复登记
+        unregisterServer(ctx, serverName)
+        try {
+          await registerConfiguredServer(ctx, serverName, raw)
+        } catch (error) {
+          configFailures.set(serverName, error instanceof Error ? error.message : String(error))
+          throw error
+        }
+        const { __source: _drop, ...persisted } = raw
+        store.servers[serverName] = persisted
+        persistStore(store)
+        return { ok: true, name: serverName }
+      }
+      if (args.action === 'set_credential') {
+        const ref = String(args.credentialRef ?? '').trim()
+        if (ref === '') throw new Error('set_credential 需要 credentialRef')
+        return { ok: true, ...(await writeCredential(ctx, ref, String(args.credentialValue ?? ''))) }
+      }
+      if (args.action === 'credential_status') {
+        const ref = String(args.credentialRef ?? '').trim()
+        if (ref === '') throw new Error('credential_status 需要 credentialRef')
+        const info = await describeCredential(ctx, ref)
+        return {
+          ref,
+          configured: info?.configured === true,
+          source: info?.source ?? '',
+          masked: info?.masked ?? '',
+        }
+      }
+      if (args.action === 'remove') {
+        const serverName = String(args.name ?? '').trim()
+        const record = registered.get(serverName)
+        if (record === undefined) throw new Error(`没有名为「${serverName}」的服务`)
+        if (record.source !== 'store') throw new Error(`「${serverName}」来自 profile 配置，请改配置文件`)
+        unregisterServer(ctx, serverName)
+        delete store.servers[serverName]
+        persistStore(store)
+        return { ok: true, name: serverName }
+      }
       throw new Error(`未知 action：${String(args.action)}`)
     },
   })
@@ -377,9 +764,109 @@ export function apply(ctx) {
       reloadConfig()
       return {
         ok: true,
-        servers: listServers(ctx.mcpManager, ctx.tools, configTexts),
+        servers: enrichFromStore(
+          listServers(ctx.mcpManager, ctx.tools, configTexts, new Set(Object.keys(store.servers))),
+          store,
+        ),
         profile: profileDir(),
+        storeFile: STORE_FILE,
       }
+    })],
+    // ---- 面板「添加 / 修改」：登记 + 落盘 ----
+    ['save', jsonHandler(async body => {
+      const name = String(body.name ?? '').trim()
+      // 「只换令牌」：配置文件里的条目不能在面板里改成自建条目，
+      // 那样会让同一服务出现两份配置；只写凭据库再重连即可
+      if (body.tokenOnly === true) {
+        const ref = String(body.token?.ref ?? '').trim()
+        const value = String(body.token?.value ?? '')
+        if (ref === '' || value === '') throw new Error('换令牌需要同时给出凭据名与新令牌')
+        await writeCredential(ctx, ref, value)
+        if (isManaged(ctx.mcpManager, name)) await ctx.mcpManager.restart(name)
+        return { ok: true, name, tokenOnly: true }
+      }
+      if (!SERVER_NAME_PATTERN.test(name)) {
+        throw new Error('服务名不合法：只能是 1–32 位字母、数字、下划线或短横线（它会成为工具前缀 mcp__<名字>__）')
+      }
+      const previousName = String(body.previousName ?? '').trim()
+      const transport = body.transport === 'stdio' ? 'stdio' : 'streamable-http'
+      // 只留连接真正需要的字段：界面里的空行、空 header 不该进配置
+      const raw = { transport, __source: 'store' }
+      if (transport === 'stdio') {
+        raw.command = String(body.command ?? '').trim()
+        if (raw.command === '') throw new Error('stdio 传输必须填启动命令')
+        raw.args = Array.isArray(body.args) ? body.args.map((a) => String(a)).filter((a) => a !== '') : []
+        raw.env = filterObject(body.env)
+        if (typeof body.cwd === 'string' && body.cwd.trim() !== '') raw.cwd = body.cwd.trim()
+      } else {
+        raw.url = String(body.url ?? '').trim()
+        if (!/^https?:\/\//i.test(raw.url)) throw new Error('URL 必须以 http:// 或 https:// 开头')
+        raw.headers = filterObject(body.headers)
+      }
+      // 界面里填了新令牌就先写进凭据库，再登记服务：
+      // 这样连接时 resolve 到的就是新值，不用先保存再重连两次
+      if (body.token !== undefined && body.token !== null) {
+        const ref = String(body.token.ref ?? '').trim()
+        const value = String(body.token.value ?? '')
+        if (ref !== '' && value !== '') await writeCredential(ctx, ref, value)
+      }
+      // 改名：先把旧名字撤掉，否则会留下一个没人管的旧服务
+      if (previousName !== '' && previousName !== name) {
+        const previous = registered.get(previousName)
+        if (previous !== undefined && previous.source !== 'store') {
+          throw new Error(`「${previousName}」来自 profile 配置，不能在面板里改名；请直接改 cordis.patch.yml`)
+        }
+        unregisterServer(ctx, previousName)
+        delete store.servers[previousName]
+      }
+      // 同名覆盖：先注销旧登记，否则 mcpManager 会拒绝重复注册
+      unregisterServer(ctx, name)
+      try {
+        await registerConfiguredServer(ctx, name, raw)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        configFailures.set(name, message)
+        throw new Error(message)
+      }
+      // __source 只是内存里的标记，不落盘
+      const { __source: _ignored, ...persisted } = raw
+      store.servers[name] = persisted
+      persistStore(store)
+      return { ok: true, name }
+    })],
+    // ---- 令牌：查询状态 / 单独写入（不依赖服务条目） ----
+    ['token-info', jsonHandler(async (_body, req) => {
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const ref = String(url.searchParams.get('ref') ?? '').trim()
+      if (ref === '') throw new Error('缺少 ref 参数')
+      const info = await describeCredential(ctx, ref)
+      return {
+        ok: true,
+        ref,
+        configured: info?.configured === true,
+        source: info?.source ?? '',
+        masked: info?.masked ?? '',
+        writable: info?.writable !== false,
+      }
+    })],
+    ['token', jsonHandler(async body => {
+      const ref = String(body.ref ?? '').trim()
+      const value = String(body.value ?? '')
+      const result = await writeCredential(ctx, ref, value)
+      return { ok: true, ...result }
+    })],
+    // ---- 面板「移除」：只允许删面板自建的条目 ----
+    ['delete', jsonHandler(async body => {
+      const name = String(body.name ?? '').trim()
+      const record = registered.get(name)
+      if (record === undefined) throw new Error(`没有名为「${name}」的服务`)
+      if (record.source !== 'store') {
+        throw new Error(`「${name}」来自 profile 配置（cordis.patch.yml），请改配置文件而不是在面板里删除`)
+      }
+      unregisterServer(ctx, name)
+      delete store.servers[name]
+      persistStore(store)
+      return { ok: true, name }
     })],
     ['probe', jsonHandler(async body => {
       const serverName = String(body.name ?? '').trim()
@@ -410,6 +897,8 @@ export function apply(ctx) {
   ctx.logger?.info?.('mcp-manager 已加载：MCP 管理面板就绪')
 }
 
-export const inject = ['tools', 'webServer', 'mcpManager']
+// credentials 必须进 inject：cordis 会等它就绪再执行 apply，
+// 这样解析 `${credential:REF}` 时服务一定在，不重蹈 dsh-mcp-client 的时序坑。
+export const inject = ['tools', 'webServer', 'mcpManager', 'credentials']
 
 export default { name, apply, inject }
