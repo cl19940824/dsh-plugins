@@ -225,6 +225,8 @@ window.__ModuleLoader__.load({
       const rows = snap.servers.map((s) => {
         const busy = snap.busyName === s.name
         const expanded = Boolean(snap.expanded[s.name])
+        // managed 由宿主 listServers 给出：false 表示服务可用但不在 mcpManager 监管下
+        const managed = s.managed !== false
         const toolRows = (s.tools || []).map((t) => h('div', { key: t.name },
           h('div', { style: styles.toolName }, t.name),
           t.description ? h('div', { style: styles.toolDesc }, t.description) : null))
@@ -235,14 +237,16 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.name }, s.name),
             h('span', { style: styles.badge }, s.status.label),
             h('span', { style: { flex: 1 } }),
+            // 不在 mcpManager 监管下的服务（由 dsh-mcp-client 插件实例直供）没有 probe/restart 通道，
+            // 按钮置灰而不是隐藏：让用户一眼看出「这个服务在，但只能改配置重启」。
             h('button', {
-              type: 'button', style: styles.ghostButton, disabled: busy,
-              title: '真实握手一次，确认服务端可达且工具清单一致',
+              type: 'button', style: { ...styles.ghostButton, opacity: managed ? 1 : 0.4 }, disabled: busy || !managed,
+              title: managed ? '真实握手一次，确认服务端可达且工具清单一致' : '该服务不在 mcpManager 监管下，无法探测',
               onClick: () => act('probe', s.name),
             }, busy ? '探测中…' : '探测'),
             h('button', {
-              type: 'button', style: styles.ghostButton, disabled: busy,
-              title: '重建该服务的连接（配置改了之后用）',
+              type: 'button', style: { ...styles.ghostButton, opacity: managed ? 1 : 0.4 }, disabled: busy || !managed,
+              title: managed ? '重建该服务的连接（配置改了之后用）' : '该服务不在 mcpManager 监管下，改配置后需重启服务',
               onClick: () => act('restart', s.name),
             }, '重连')),
           s.url ? h('div', { style: styles.meta, title: s.url }, s.url) : null,
@@ -265,7 +269,7 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', style: styles.iconButton, title: '关闭', onClick: () => set({ open: false }) }, CLOSE_ICON)),
           h('div', { style: styles.body },
             h('p', { style: styles.hint },
-              '这里列的是运行时真正接管了的 MCP 服务：状态来自实际的连接监管，工具清单来自模型此刻可调用的工具注册表。新增服务需要往 profile 的 MCP 配置里加一条（或用带配置补丁的 bundle），加完点「重连」即可生效。'),
+              '这里列的是运行时真正接管了的 MCP 服务，工具清单来自模型此刻可调用的工具注册表。两种形态：受 mcpManager 监管的服务（可探测 / 重连）与由 dsh-mcp-client 插件实例直接提供的服务（工具照常可用，但只能改配置后重启）。新增服务需要往 profile 的 MCP 配置里加一条，或用带配置补丁的 bundle。'),
             snap.error ? h('p', { style: styles.error }, snap.error) : null,
             h('div', { style: styles.list },
               rows.length ? rows : h('p', { style: styles.empty }, '还没有接入任何 MCP 服务。')),
@@ -273,7 +277,7 @@ window.__ModuleLoader__.load({
               '需要排查「模型看不到某个 MCP 工具」时：先看这里的状态是否为「已连接」，再展开确认识工具在清单里；也可以用 Agent 工具 mcp_servers（action=list/probe/restart）从对话侧确认。')),
           h('div', { style: styles.footer },
             h('span', { style: styles.count },
-              `${snap.servers.filter((s) => s.status && s.status.ok).length}/${snap.servers.length} 已连接`),
+              `${snap.servers.filter((s) => s.status && s.status.ok).length}/${snap.servers.length} 可用`),
             h('button', { type: 'button', style: styles.ghostButton, disabled: snap.loading, onClick: () => refresh() },
               snap.loading ? '刷新中…' : '刷新'))))
     }
