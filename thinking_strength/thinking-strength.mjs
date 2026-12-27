@@ -5,33 +5,22 @@
  * 浏览器半边是一个勾选框（渲染在 `conversation.input.right`）：
  *
  *   - 勾选状态 = 当前模型在 llm-pi-ai 配置里是否声明了 `reasoningEfforts`；
- *   - 勾上   → 往 profile 的 `cordis.patch.yml`（llm-pi-ai 条目里该模型的
- *             `providers.<provider>.models[].reasoningEfforts`）**补全**一份默认档位：
+ *   - 勾上   → 经 DSH 的 settings 服务往 profile 配置里该模型的
+ *             `providers.<provider>.models[].reasoningEfforts` **补全**一份默认档位：
  *             `{ off: null, low: low, high: high, max: max }`；
  *   - 取消   → 从该模型条目里**删除** `reasoningEfforts` 字段。
  *
- * 为什么改的是 patch 文件而不是 llm 请求：DSH 的 llm 校验层
+ * 为什么改的是配置而不是 llm 请求：DSH 的 llm 校验层
  * （resolveCallWithInfo）只接受「模型目录声明过的档位」；模型没声明时任何显式
  * reasoningEffort 都会抛 UNSUPPORTED_REASONING_EFFORT。`reasoningEfforts` 就是
  * llm-pi-ai 给手写 provider 模型声明能力的字段 —— 它物化成 reasoning:true +
  * thinkingLevelMap，内置 ModelSelect 的 effort 面板才会出现，`reasoning_effort`
  * 才会随请求发出（openai-completions 默认走 `params.reasoning_effort = wire`）。
  *
- * 生效方式：patch 文件写入后，长驻 surface（web GUI）会热重载 profile 补丁层；
- * 若模型选择器里的 effort 面板没有立刻出现，重开 profile / 重启 dsh 即生效。
- *
- * profile 定位：优先 `DSH_PROFILE_DIR` → `DSH_HOME`+`DSH_PROFILE` → 兜底扫描
- * `$DSH_HOME/profiles/*` 找装了本插件的目录（多个时取 patch 文件最新改动的）。
- *
- * YAML 解析用 profile 共享 store 里的 `yaml`（先裸导入，失败则回退到
- * `$DSH_HOME/profiles/node_modules/yaml/dist/index.js` 以文件 URL 导入），
- * 用 parseDocument 保护注释与排版，只改动目标模型的条目。
+ * 生效方式（DSH 0.4+）：通过 `settings.update(ns, patch, revision)` 写回当前 profile
+ * 的补丁层并触发配置热重载，不再自行解析 / 改写 YAML；profile 由当前运行的
+ * configEditor 决定，不再依赖 DSH_PROFILE_DIR 等环境变量。
  */
-
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
 
 /** 稳定的 cordis 插件名（= entry id）。 */
 export const name = 'dsh-thinking-strength'
@@ -55,107 +44,33 @@ function reasonOf(error) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* profile / patch 文件定位                                                      */
+/* 当前 profile 中 llm-pi-ai 的实时配置定位                                        */
 /* -------------------------------------------------------------------------- */
-
-function dshHome() {
-  const given = (process.env.DSH_HOME ?? '').trim()
-  if (given.length > 0) return given
-  return join(homedir(), '.dsh')
-}
-
-/** 定位当前 profile 目录（优先环境变量，兜底扫描）。找不到返回 null。 */
-function resolveProfileDir() {
-  const dirEnv = (process.env.DSH_PROFILE_DIR ?? '').trim()
-  if (dirEnv.length > 0) return dirEnv
-  const nameEnv = (process.env.DSH_PROFILE ?? '').trim()
-  if (nameEnv.length > 0) return join(dshHome(), 'profiles', nameEnv)
-  const profilesRoot = join(dshHome(), 'profiles')
-  let best = null
-  try {
-    for (const entry of readdirSync(profilesRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
-      const dir = join(profilesRoot, entry.name)
-      const marker = join(dir, 'node_modules', 'dsh-thinking-strength')
-      const patch = join(dir, 'cordis.patch.yml')
-      if (!existsSync(marker) || !existsSync(patch)) continue
-      const rec = { dir, patchMtime: statSync(patch).mtimeMs }
-      if (best === null || rec.patchMtime > best.patchMtime) best = rec
-    }
-  } catch { /* 扫描失败就交给上层报错 */ }
-  return best ? best.dir : null
-}
-
-/** profile 下的用户补丁层（llm-pi-ai 配置就写在这里）。 */
-function patchFileOf(profileDir) {
-  return join(profileDir, 'cordis.patch.yml')
-}
-
-/* -------------------------------------------------------------------------- */
-/* yaml 解析（双路导入，注释与排版由 parseDocument 保留）                          */
-/* -------------------------------------------------------------------------- */
-
-let yamlPromise = null
-
-async function loadYamlModule() {
-  try {
-    return await import('yaml')
-  } catch { /* 运行时的解析器可能够不到共享 store，走下面的绝对路径 */ }
-  const candidates = [
-    join(dshHome(), 'profiles', 'node_modules', 'yaml', 'dist', 'index.js'),
-    (() => {
-      const dir = resolveProfileDir()
-      return dir ? join(dirname(dir), 'node_modules', 'yaml', 'dist', 'index.js') : ''
-    })()
-  ]
-  for (const candidate of candidates) {
-    if (candidate.length > 0 && existsSync(candidate)) {
-      return await import(pathToFileURL(candidate).href)
-    }
-  }
-  throw new Error('找不到可用的 yaml 库（$DSH_HOME/profiles/node_modules/yaml/dist/index.js）')
-}
-
-function yamlModule() {
-  yamlPromise ??= loadYamlModule()
-  return yamlPromise
-}
-
-/* -------------------------------------------------------------------------- */
-/* cordis.patch.yml 里的定位与编辑                                               */
-/* -------------------------------------------------------------------------- */
-
-/** 顶层数组里 llm-pi-ai 条目的下标；找不到返回 -1。 */
-function llmEntryIndex(doc) {
-  const seq = doc.contents
-  if (!seq || !Array.isArray(seq.items)) return -1
-  for (let i = 0; i < seq.items.length; i++) {
-    const id = seq.items[i]?.get?.('id')
-    const nm = seq.items[i]?.get?.('name')
-    if (id === 'llm-pi-ai' || nm === '@deepseek-ai/dsh-llm-pi-ai') return i
-  }
-  return -1
-}
 
 /**
- * 定位 llm-pi-ai 配置里 (provider, model) 对应的 models 序列下标。
- * 返回 { ok, base?, why? }；base 是直达该模型条目的路径数组。
+ * 在当前 profile 里定位 llm-pi-ai 条目和它的 settings 描述符。
+ * @param {{ settings?: any, configEditor?: any }} services
+ * @returns {{ ns: string, desc: any, file: string }}
  */
-function modelEntryPath(doc, entryIndex, provider, model) {
-  const config = doc.getIn([entryIndex, 'config'])
-  if (!config || typeof config.get !== 'function') return { ok: false, why: 'llm-pi-ai 条目没有 config' }
-  const providers = config.get('providers')
-  if (!providers || typeof providers.get !== 'function') return { ok: false, why: 'llm-pi-ai config 里没有 providers' }
-  const route = providers.get(provider)
-  if (!route || typeof route.get !== 'function') return { ok: false, why: `provider "${provider}" 未配置` }
-  const models = route.get('models')
-  if (!models || !Array.isArray(models.items)) return { ok: false, why: `provider "${provider}" 没有 models 列表` }
-  for (let j = 0; j < models.items.length; j++) {
-    if (models.items[j]?.get?.('id') === model) {
-      return { ok: true, base: [entryIndex, 'config', 'providers', provider, 'models', j] }
-    }
+function llmTarget(services) {
+  const { settings, configEditor } = services
+  if (!settings || !configEditor || typeof settings.describe !== 'function') {
+    throw new Error('settings / configEditor 服务不可用（需要 DSH 0.4+）')
   }
-  return { ok: false, why: `模型 "${model}" 未在 llm-pi-ai 的 ${provider}.models 中找到` }
+  const entries = typeof configEditor.entries === 'function' ? configEditor.entries() : []
+  const entry = entries.find((e) => e?.options?.name === '@deepseek-ai/dsh-llm-pi-ai')
+    ?? entries.find((e) => e?.options?.id === 'llm-pi-ai')
+  if (!entry) throw new Error('llm-pi-ai 未在当前 profile 中配置')
+  const ns = entry.options.id
+  const desc = settings.describe().find((d) => d.ns === ns)
+  if (!desc) throw new Error('llm-pi-ai 未提供可编辑的实时配置（settings）')
+  return { ns, desc, file: String(configEditor.documentPath ?? '') }
+}
+
+/** 取某一层（生效值 desc.value 或用户覆盖值 desc.user）里 provider 的 models 数组。 */
+function modelsIn(section, provider) {
+  const route = section?.providers?.[provider]
+  return route && Array.isArray(route.models) ? route.models : null
 }
 
 /** 当前模型（浏览器半边投影为空时的回退）。 */
@@ -168,12 +83,6 @@ function defaultModel(ctx) {
   return null
 }
 
-function writePatchAtomic(file, content) {
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, content, 'utf8')
-  renameSync(tmp, file)
-}
-
 /** 从 Request 里取查询参数（兼容绝对/相对 URL）。 */
 function queryParamsOf(request) {
   const urlText = String(request.url ?? '')
@@ -181,15 +90,22 @@ function queryParamsOf(request) {
   return new URLSearchParams(qIndex >= 0 ? urlText.slice(qIndex + 1) : '')
 }
 
+/** 用 Response.json 的 status 判断错误类别：找不到条目/模型 → 404，其余 → 500。 */
+function statusOf(error) {
+  const message = reasonOf(error)
+  return /未在当前 profile|未提供可编辑|未在 llm-pi-ai 的|没有 models/.test(message) ? 404 : 500
+}
+
 /* -------------------------------------------------------------------------- */
 /* 面板 / API                                                                   */
 /* -------------------------------------------------------------------------- */
 
 export function apply(ctx) {
-  ctx.inject(['connection'], (scoped) => {
+  ctx.inject(['connection', 'settings', 'configEditor'], (scoped) => {
     const conn = scoped.connection
+    const services = { settings: scoped.settings, configEditor: scoped.configEditor }
 
-    /** 读状态：当前模型有没有声明 reasoningEfforts（每次回读文件）。 */
+    /** 读状态：当前模型有没有声明 reasoningEfforts（每次读 settings 生效值）。 */
     const handleState = async (request) => {
       try {
         const params = queryParamsOf(request)
@@ -200,17 +116,13 @@ export function apply(ctx) {
           provider = def?.provider ?? ''
           model = def?.model ?? ''
         }
-        const profileDir = resolveProfileDir()
-        if (!profileDir) throw new Error('定位不到 profile 目录（DSH_PROFILE_DIR / DSH_PROFILE 未设置，也没扫到装着本插件的 profile）')
-        const file = patchFileOf(profileDir)
-        const { parseDocument } = await yamlModule()
-        const doc = parseDocument(readFileSync(file, 'utf8'))
-        const entry = llmEntryIndex(doc)
-        const located = entry >= 0 && provider && model ? modelEntryPath(doc, entry, provider, model) : { ok: false }
-        const has = !!(located.ok && doc.getIn([...located.base, 'reasoningEfforts']) !== undefined)
-        return json({ ok: true, provider, model, has, profile: basename(profileDir), patch: file })
+        const target = llmTarget(services)
+        const models = provider && model ? modelsIn(target.desc.value, provider) : null
+        const modelInfo = models?.find((m) => m?.id === model)
+        const has = modelInfo?.reasoningEfforts !== undefined
+        return json({ ok: true, provider, model, has, profile: profileNameOf(target.file), patch: target.file })
       } catch (error) {
-        return json({ ok: false, error: reasonOf(error) }, 500)
+        return json({ ok: false, error: reasonOf(error) }, statusOf(error))
       }
     }
 
@@ -228,28 +140,26 @@ export function apply(ctx) {
         const enabled = body?.enabled === true
         if (!provider || !model) return json({ ok: false, error: '缺少 provider / model' }, 400)
 
-        const profileDir = resolveProfileDir()
-        if (!profileDir) throw new Error('定位不到 profile 目录（DSH_PROFILE_DIR / DSH_PROFILE 未设置，也没扫到装着本插件的 profile）')
-        const file = patchFileOf(profileDir)
-        if (!existsSync(file)) throw new Error(`profile 补丁文件不存在：${file}`)
-
-        const { parseDocument } = await yamlModule()
-        const doc = parseDocument(readFileSync(file, 'utf8'))
-        const entry = llmEntryIndex(doc)
-        if (entry < 0) return json({ ok: false, error: 'llm-pi-ai 未在 profile 的 cordis.patch.yml 中找到' }, 404)
-        const located = modelEntryPath(doc, entry, provider, model)
-        if (!located.ok) return json({ ok: false, error: located.why }, 404)
-
-        if (enabled) {
-          doc.setIn([...located.base, 'reasoningEfforts'], DEFAULT_EFFORTS)
-        } else {
-          doc.deleteIn([...located.base, 'reasoningEfforts'])
+        const target = llmTarget(services)
+        const userModels = modelsIn(target.desc.user, provider)
+        if (!userModels) {
+          return json({ ok: false, error: `模型 "${model}" 未在 llm-pi-ai 的 ${provider}.models 中找到` }, 404)
         }
-        writePatchAtomic(file, doc.toString({ lineWidth: 0 }))
-        console.error(`${TAG} ${enabled ? '已补全' : '已删除'} reasoningEfforts：${provider} / ${model} -> ${file}`)
-        return json({ ok: true, provider, model, enabled, profile: basename(profileDir), patch: file })
+        const index = userModels.findIndex((m) => m?.id === model)
+        if (index < 0) {
+          return json({ ok: false, error: `模型 "${model}" 未在 llm-pi-ai 的 ${provider}.models 中找到` }, 404)
+        }
+        const nextModels = userModels.map((m, i) => {
+          if (i !== index) return m
+          if (enabled) return { ...m, reasoningEfforts: { ...DEFAULT_EFFORTS } }
+          const { reasoningEfforts: _removed, ...rest } = m
+          return rest
+        })
+        await services.settings.update(target.ns, { providers: { [provider]: { models: nextModels } } }, target.desc.revision)
+        console.error(`${TAG} ${enabled ? '已补全' : '已删除'} reasoningEfforts：${provider} / ${model} -> ${target.file}`)
+        return json({ ok: true, provider, model, enabled, profile: profileNameOf(target.file), patch: target.file })
       } catch (error) {
-        return json({ ok: false, error: reasonOf(error) }, 500)
+        return json({ ok: false, error: reasonOf(error) }, statusOf(error))
       }
     }
 
@@ -267,9 +177,16 @@ export function apply(ctx) {
       }
     }
 
-    const dir = resolveProfileDir()
-    console.error(`${TAG} patch = ${dir ? patchFileOf(dir) : '（profile 目录未定位到）'}`)
+    let target = null
+    try { target = llmTarget(services) } catch { /* 启动时 llm-pi-ai 可能还没就绪，接口会再报 */ }
+    console.error(`${TAG} patch = ${target ? target.file : '（llm-pi-ai 配置当前不可用）'}`)
   })
+}
+
+/** profile 名 = patch 文件所在目录名。 */
+function profileNameOf(file) {
+  const parts = String(file).split(/[\\/]/).filter(Boolean)
+  return parts.length >= 2 ? parts[parts.length - 2] : ''
 }
 
 export const inject = []

@@ -131,7 +131,10 @@ function listServers(manager, tools, configTexts, storeServers = new Set()) {
   const byServer = new Map()
   let definitions = []
   try {
-    definitions = typeof tools?.definitions === 'function' ? tools.definitions() : []
+    // DSH 0.4 起工具注册表把 definitions() 改成了 getAll()；旧版没有 getAll，
+    // 保留 definitions() 兜底。两个都不在（headless/未注入）就当没有工具。
+    if (typeof tools?.getAll === 'function') definitions = tools.getAll()
+    else if (typeof tools?.definitions === 'function') definitions = tools.definitions()
   } catch {
     definitions = []
   }
@@ -385,7 +388,7 @@ async function expandCredentialTemplates(value, credentials, where) {
     const hit = resolved[index]
     index += 1
     if (hit === undefined || typeof hit.value !== 'string' || hit.value === '') {
-      throw new Error(`${where}: 凭据 ${ref} 未配置（${credentialsFileHint()}）`)
+      throw new Error(`${where}: 凭据 ${ref} 未配置（${credentialFileHint()}）`)
     }
   }
   // 单遍替换：每遇到一个 token 就按序取下一个已解析值，避免解析值里本身含 `${` 被二次展开

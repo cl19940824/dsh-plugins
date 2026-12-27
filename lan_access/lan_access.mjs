@@ -262,8 +262,24 @@ export function apply(ctx) {
       getAccessKey: () => accessKey,
       getLaunchToken: () => {
         try {
-          const url = new URL(scoped.connection.authenticatedUrl(`http://127.0.0.1:${String(upstreamPort)}`))
-          return url.searchParams.get('token') ?? ''
+          // DSH 0.4 取消了 connection.authenticatedUrl；带 launch token 的入口
+          // 改由 webserver/entry-url 事件收集（由 host-authentication-token 填充）。
+          const baseUrl = `http://127.0.0.1:${String(upstreamPort)}`
+          const entries = []
+          scoped.emit(scoped.webServer, 'webserver/entry-url', baseUrl, entries)
+          const wanted = new URL(baseUrl)
+          for (const entry of entries) {
+            let url
+            try {
+              url = new URL(entry?.url)
+            } catch {
+              continue
+            }
+            if (url.origin !== wanted.origin || url.pathname !== wanted.pathname) continue
+            const tokens = url.searchParams.getAll('token')
+            if (tokens.length === 1 && tokens[0]) return tokens[0]
+          }
+          return ''
         } catch (error) {
           console.error(`${TAG} 取 launch token 失败：${String(error?.message ?? error)}`)
           return ''

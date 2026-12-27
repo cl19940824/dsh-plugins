@@ -64,8 +64,10 @@ GET http://127.0.0.1:3080/?token=<进程 launch token>   （Host: 127.0.0.1:3080
 ```
 
 把这份 cookie 缓存起来，转发时替换掉浏览器带来的 Cookie。**浏览器全程不接触 dsh 的
-token/cookie**，鉴权都在代理里完成。launch token 从 `ctx.connection.authenticatedUrl()`
-取（连接服务就绪后才有，所以整个代理挂在 `ctx.inject(['connection','webServer'], …)` 里）。
+token/cookie**，鉴权都在代理里完成。launch token 通过派发 `webserver/entry-url` 事件从
+`host-authentication-token` 填充的入口 URL 中取（DSH 0.4 起移除了
+`ctx.connection.authenticatedUrl()`；整个代理仍挂在
+`ctx.inject(['connection','webServer'], …)` 里，等连接服务就绪后再挂）。
 
 ### 转发时的头改写（必须一起改，少一个就 403）
 

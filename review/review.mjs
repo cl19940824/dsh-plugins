@@ -76,9 +76,10 @@ function resultIdentity(event) {
   if (!data || typeof data !== 'object') return null
   const message = data.message
   if (!message || typeof message !== 'object') return null
-  const callId = message.source?.callId ?? message.content?.[0]?.toolCallId
+  const callId = message.source?.callId ?? message.toolCallId ?? message.content?.[0]?.toolCallId
   if (typeof callId !== 'string') return null
-  const isError = message.content?.[0]?.isError === true
+  // DSH 0.4+ 把 isError 提到 ToolResultMessage 顶层；旧版放在 content[0] 上，两者都兼容。
+  const isError = message.isError === true || message.content?.[0]?.isError === true
   return { callId, isError }
 }
 

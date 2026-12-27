@@ -47,8 +47,8 @@
  *   依据 header diff 发 tool-addition/tool-removal 消息，不用插件管。
  * * 当前模型路由（与 dsh-api-session-controller selectionFor / agent-loop
  *   prepareRequest 完全相同的优先级）：
- *   sessionProjections.stateOf(session,'modelSelection').pending（用户刚选）
- *   → session.requestHeader().config（上次请求头）→ agent.options（新代理）
+ *   agent.model.current()（DSH 0.4+ 域服务：已包办用户刚选 / 上次请求头 /
+ *   agent.options；旧版回退到 sessionProjections.stateOf 等同样顺序）
  *   → agentDefaultModel.currentSelection()（默认模型）。
  * * 图片持久化：attachments.saveImage({data, mediaType, name?}) 返回
  *   ImageAttachmentRef。本地存档会校验「声明的 mediaType 与字节内容一致」
@@ -216,10 +216,17 @@ export function apply(ctx, config) {
   // ================================================================ 能力缓存
   /** `${provider}\0${model}` → { input, at }；llm/adapters-updated 或 TTL 过期失效。 */
   const capabilityCache = new Map()
-  ctx.on('llm/adapters-updated', () => {
+  let discoveryCache = { at: 0, rows: undefined }
+  const invalidateCapabilities = () => {
     capabilityCache.clear()
     discoveryCache = { at: 0, rows: undefined }
-  })
+  }
+  ctx.on('llm/adapters-updated', invalidateCapabilities)
+  // DSH 0.4：改模型声明（如 dsh-multimodal 勾选「图片」）只会热更新设置文档，
+  // 适配器的路由集合没变就不会发 llm/adapters-updated；只听后者会让候选目录
+  // 白等一个 60s 缓存周期。任何设置文档落盘都清一次能力缓存，代价只是下次
+  // 目录请求重新读一遍内存里的模型声明。
+  ctx.on('settings/document-updated', invalidateCapabilities)
 
   /** 模型声明的 inputModalities（dsh-llm resolveModelInfo；pi-ai 是纯内存读）。 */
   const declaredInput = async (provider, model, signal) => {
@@ -242,7 +249,6 @@ export function apply(ctx, config) {
   }
 
   // ================================================================ 模型目录
-  let discoveryCache = { at: 0, rows: undefined }
   /** 全量模型目录（带是否声明图片输入），设置面板与「自动选择」共用。 */
   const discoverModels = async (signal) => {
     if (discoveryCache.rows !== undefined && Date.now() - discoveryCache.at < CAPABILITY_TTL_MS) {
@@ -297,6 +303,14 @@ export function apply(ctx, config) {
    * agent.options（子代理/fresh）→ 默认模型。
    */
   const sessionRoute = (agent) => {
+    try {
+      // DSH 0.4+：agent.model 是所属域服务，内部按 pending → lastUsed → options 解析。
+      const current = agent.model?.current?.()
+      if (typeof current?.provider === 'string' && current.provider.length > 0
+        && typeof current?.model === 'string' && current.model.length > 0) {
+        return { provider: current.provider, model: current.model }
+      }
+    } catch { /* 旧版或非常规 agent 没有该服务，走下面的兜底 */ }
     try {
       const projections = ctx.get('sessionProjections')
       const pending = projections?.stateOf?.(agent.session, 'modelSelection')?.pending

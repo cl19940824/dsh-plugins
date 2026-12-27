@@ -29,12 +29,12 @@ DSH 的 llm 校验层（`resolveCallWithInfo`）只接受**模型目录声明过
 
 **宿主半边**（`thinking-strength.mjs`）解释：
 
-- 定位 profile：优先 `DSH_PROFILE_DIR` → `DSH_HOME` + `DSH_PROFILE` → 兜底扫描
-  `$DSH_HOME/profiles/*` 找装了本插件的目录。
-- 读写目标：`<profile>/cordis.patch.yml` 里 llm-pi-ai 条目的
-  `config.providers.<provider>.models[].reasoningEfforts`。
-- YAML 用 profile 共享 store 里的 `yaml`（`parseDocument`），改目标模型那一段时
-  **保留其它注释与排版**；写文件走「临时文件 + rename」。
+- 定位配置：通过 DSH 0.4+ 的 `configEditor` 找到当前 profile 里 `@deepseek-ai/dsh-llm-pi-ai`
+  条目的 id，再用 `settings.describe()` 找到它的配置描述符；不再读环境变量、不再扫描目录。
+- 读写目标：`config.providers.<provider>.models[].reasoningEfforts`。读状态取 settings
+  的**生效值**（`desc.value`），写入取**用户覆盖值**（`desc.user`）改完用
+  `settings.update(ns, patch, revision)` 提交，由 DSH 写回当前 profile 的补丁层并热重载；
+  本插件不直接解析或改写 YAML。
 - 补全的默认档位：`{ off: null, low: low, high: high, max: max }`
   （`off` 不传参 = 上游默认不开思考，其余档位直发 wire 值）。
 
@@ -50,14 +50,14 @@ DSH 的 llm 校验层（`resolveCallWithInfo`）只接受**模型目录声明过
 
 ## 生效时机
 
-patch 文件写入后，长驻 surface（web GUI）会热重载 profile 补丁层。若模型选择器里的
-effort 面板没有**立刻**出现，重开 profile / 重启 dsh 即生效。
+`settings.update` 提交后 DSH 会重建配置并热更新页面；若模型选择器里的 effort 面板
+没有**立刻**出现，重新打开一次模型选择器即可。
 
 ## 文件
 
 - `package.json` —— 组合包清单：`dsh.bundle.patch`、`dsh.client`、`peerDependencies`
 - `cordis.patch.yml` —— 补丁片段：把宿主半边插进 profile 插件树（`name` 裸包标识符）
-- `thinking-strength.mjs` —— 宿主半边（profile 定位 + patch 编辑 + /api）
+- `thinking-strength.mjs` —— 宿主半边（settings 读写 + /api）
 - `lib/client.js` —— 网页半边（输入框里的勾选框）
 - `locale/zh.json`、`locale/en.json` —— 组合包列表里的标题 / 简介
 
@@ -70,16 +70,12 @@ pnpm add <本仓库路径>/thinking_strength
 装完**默认启用**，并出现在 profile `package.json` 的 `dsh.profile.bundles` 数组里。
 网页那半边靠 `package.json` 的 `dsh.client` 被 `dsh-client-modules` 自动发现。
 
-**版本要求**：dsh `0.2.0-rc.2`（`package.json` 的 `engines.dsh`）。
+**版本要求**：dsh `^0.4.0-rc.1`（`package.json` 的 `engines.dsh`）。
 
-## 环境变量（可选）
+## 测试
 
-| 变量 | 作用 |
-| --- | --- |
-| `DSH_PROFILE_DIR=<目录>` | 直接指定 profile 目录（含 `cordis.patch.yml`） |
-| `DSH_PROFILE=<名字>` | 结合 `DSH_HOME`（默认 `~/.dsh`）算出 profile 目录 |
-
-两者都不设时，插件自动扫描装了它的 profile。自测时设 `DSH_PROFILE_DIR` 指到临时目录即可。
+用一个临时 `DSH_HOME` 和测试 profile 启动 DSH，插件会自动作用于该 profile，
+不再需要 `DSH_PROFILE_DIR` 之类的环境变量。
 
 ## 边界与已知行为
 

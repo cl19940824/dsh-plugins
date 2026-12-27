@@ -168,7 +168,7 @@ client-modules 轮询到并热替换，不用重启（保险起见再刷一次�
 
 | 形态 | 要求 |
 | --- | --- |
-| `bundle` | dsh `>=0.2.0-rc.2 <0.3.0`（以各插件 `package.json` 的 `engines.dsh` 为准） |
+| `bundle` | dsh `^0.4.0-rc.1`（以各插件 `package.json` 的 `engines.dsh` 为准；未声明 `engines.dsh` 的插件不受版本门禁限制） |
 | `legacy` | 未声明版本约束，面向随桌面版分发的形态设计 |
 
 ## 数据落盘

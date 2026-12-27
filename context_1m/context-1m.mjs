@@ -5,8 +5,8 @@
  * 浏览器半边是一个勾选框（渲染在 `conversation.input.right`）：
  *
  *   - 勾选状态 = 当前模型在 llm-pi-ai 配置里**是否声明了 onTokens**（默认 1,000,000）；
- *   - 勾上   → 往 profile 的 `cordis.patch.yml`（llm-pi-ai 条目里该模型的
- *             `providers.<provider>.models[]`）写入 `contextWindow: <onTokens>`；
+ *   - 勾上   → 通过 `settings.update()` 更新 llm-pi-ai 的实时配置（该模型的
+ *             `providers.<provider>.models[]`），写入 `contextWindow: <onTokens>`；
  *   - 取消   → 写入 `contextWindow: <offTokens>`（逐模型 `models` 表优先，
  *             否则用全局 `offTokens`），**不再删除该字段**。
  *
@@ -21,24 +21,15 @@
  * 其中 W 就是这个 `contextWindow`。把 W 谎报成 1M 会把阈值顶到 ~800k，
  * 于是压缩永远等不到真实上限。声明值必须诚实（或用 offTokens 写回诚实值）。
  *
- * 生效方式：patch 文件写入后，长驻 surface（web GUI）会热重载 profile 补丁层；
- * 若上下文容量提示没有立刻变化，重开 profile / 重启 dsh 即生效。
- *
- * profile 定位：优先 `DSH_PROFILE_DIR` → `DSH_HOME`+`DSH_PROFILE` → 兜底扫描
- * `$DSH_HOME/profiles/*` 找装了本插件的目录（多个时取 patch 文件最新改动的）。
- *
- * YAML 解析用 profile 共享 store 里的 `yaml`（先裸导入，失败则回退到
- * `$DSH_HOME/profiles/node_modules/yaml/dist/index.js` 以文件 URL 导入），
- * 用 parseDocument 保护注释与排版，只改动目标模型的条目。
+ * 生效方式（DSH 0.4+）：配置写入完全交给 `settings` / `configEditor` 服务，
+ * 由 config-editor 做补丁合成、加锁、校验与热重载，不再自己定位或改写
+ * `cordis.patch.yml`（0.4 起直接改文件不会触发热重载，且可能被配置编辑器覆盖）。
  */
 
 import z from '@deepseek-ai/schemastery'
-import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { basename, dirname } from 'node:path'
 
-/** 稳定的 cordis 插件名（= entry id）。 */
+/** 稳定的 cordis 插件名（entry id 可能与安装时选择的 id 不同，这里只用于日志/展示）。 */
 export const name = 'dsh-context-1m'
 
 const TAG = '[dsh-context-1m]'
@@ -79,11 +70,6 @@ function reasonOf(error) {
   return `${code}: ${message}`
 }
 
-/* -------------------------------------------------------------------------- */
-/* 配置归一化                                                                    */
-/* -------------------------------------------------------------------------- */
-
-/** 把 apply 拿到的 config 归一化成 { on, off, models }（缺省值兜底）。 */
 function normalizePolicy(config) {
   const on = Number.isFinite(config?.onTokens) ? config.onTokens : CONTEXT_1M
   const off = Number.isFinite(config?.offTokens) ? config.offTokens : CONTEXT_OFF
@@ -101,110 +87,6 @@ function offTokensFor(policy, provider, model) {
   return policy.off
 }
 
-/* -------------------------------------------------------------------------- */
-/* profile / patch 文件定位                                                      */
-/* -------------------------------------------------------------------------- */
-
-function dshHome() {
-  const given = (process.env.DSH_HOME ?? '').trim()
-  if (given.length > 0) return given
-  return join(homedir(), '.dsh')
-}
-
-/** 定位当前 profile 目录（优先环境变量，兜底扫描）。找不到返回 null。 */
-function resolveProfileDir() {
-  const dirEnv = (process.env.DSH_PROFILE_DIR ?? '').trim()
-  if (dirEnv.length > 0) return dirEnv
-  const nameEnv = (process.env.DSH_PROFILE ?? '').trim()
-  if (nameEnv.length > 0) return join(dshHome(), 'profiles', nameEnv)
-  const profilesRoot = join(dshHome(), 'profiles')
-  let best = null
-  try {
-    for (const entry of readdirSync(profilesRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue
-      const dir = join(profilesRoot, entry.name)
-      const marker = join(dir, 'node_modules', 'dsh-context-1m')
-      const patch = join(dir, 'cordis.patch.yml')
-      if (!existsSync(marker) || !existsSync(patch)) continue
-      const rec = { dir, patchMtime: statSync(patch).mtimeMs }
-      if (best === null || rec.patchMtime > best.patchMtime) best = rec
-    }
-  } catch { /* 扫描失败就交给上层报错 */ }
-  return best ? best.dir : null
-}
-
-/** profile 下的用户补丁层（llm-pi-ai 配置就写在这里）。 */
-function patchFileOf(profileDir) {
-  return join(profileDir, 'cordis.patch.yml')
-}
-
-/* -------------------------------------------------------------------------- */
-/* yaml 解析（双路导入，注释与排版由 parseDocument 保留）                          */
-/* -------------------------------------------------------------------------- */
-
-let yamlPromise = null
-
-async function loadYamlModule() {
-  try {
-    return await import('yaml')
-  } catch { /* 运行时的解析器可能够不到共享 store，走下面的绝对路径 */ }
-  const candidates = [
-    join(dshHome(), 'profiles', 'node_modules', 'yaml', 'dist', 'index.js'),
-    (() => {
-      const dir = resolveProfileDir()
-      return dir ? join(dirname(dir), 'node_modules', 'yaml', 'dist', 'index.js') : ''
-    })()
-  ]
-  for (const candidate of candidates) {
-    if (candidate.length > 0 && existsSync(candidate)) {
-      return await import(pathToFileURL(candidate).href)
-    }
-  }
-  throw new Error('找不到可用的 yaml 库（$DSH_HOME/profiles/node_modules/yaml/dist/index.js）')
-}
-
-function yamlModule() {
-  yamlPromise ??= loadYamlModule()
-  return yamlPromise
-}
-
-/* -------------------------------------------------------------------------- */
-/* cordis.patch.yml 里的定位与编辑                                               */
-/* -------------------------------------------------------------------------- */
-
-/** 顶层数组里 llm-pi-ai 条目的下标；找不到返回 -1。 */
-function llmEntryIndex(doc) {
-  const seq = doc.contents
-  if (!seq || !Array.isArray(seq.items)) return -1
-  for (let i = 0; i < seq.items.length; i++) {
-    const id = seq.items[i]?.get?.('id')
-    const nm = seq.items[i]?.get?.('name')
-    if (id === 'llm-pi-ai' || nm === '@deepseek-ai/dsh-llm-pi-ai') return i
-  }
-  return -1
-}
-
-/**
- * 定位 llm-pi-ai 配置里 (provider, model) 对应的 models 序列下标。
- * 返回 { ok, base?, why? }；base 是直达该模型条目的路径数组。
- */
-function modelEntryPath(doc, entryIndex, provider, model) {
-  const config = doc.getIn([entryIndex, 'config'])
-  if (!config || typeof config.get !== 'function') return { ok: false, why: 'llm-pi-ai 条目没有 config' }
-  const providers = config.get('providers')
-  if (!providers || typeof providers.get !== 'function') return { ok: false, why: 'llm-pi-ai config 里没有 providers' }
-  const route = providers.get(provider)
-  if (!route || typeof route.get !== 'function') return { ok: false, why: `provider "${provider}" 未配置` }
-  const models = route.get('models')
-  if (!models || !Array.isArray(models.items)) return { ok: false, why: `provider "${provider}" 没有 models 列表` }
-  for (let j = 0; j < models.items.length; j++) {
-    if (models.items[j]?.get?.('id') === model) {
-      return { ok: true, base: [entryIndex, 'config', 'providers', provider, 'models', j] }
-    }
-  }
-  return { ok: false, why: `模型 "${model}" 未在 llm-pi-ai 的 ${provider}.models 中找到` }
-}
-
 /** 当前模型（浏览器半边投影为空时的回退）。 */
 function defaultModel(ctx) {
   try {
@@ -215,10 +97,23 @@ function defaultModel(ctx) {
   return null
 }
 
-function writePatchAtomic(file, content) {
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, content, 'utf8')
-  renameSync(tmp, file)
+/** 找当前 profile 里提供 provider 字典的 llm-pi-ai 条目。 */
+function llmTarget(services) {
+  const { settings, configEditor } = services
+  if (!settings || !configEditor) throw new Error('settings / configEditor 服务不可用（需要 DSH 0.4+）')
+  const entries = typeof configEditor.entries === 'function' ? configEditor.entries() : []
+  const entry = entries.find((e) => e.options?.name === '@deepseek-ai/dsh-llm-pi-ai') || entries.find((e) => e.options?.id === 'llm-pi-ai')
+  if (!entry) throw new Error('llm-pi-ai 未在当前 profile 中配置')
+  const ns = entry.options.id
+  const desc = settings.describe().find((d) => d.ns === ns)
+  if (!desc) throw new Error('llm-pi-ai 未提供可编辑的实时配置')
+  return { ns, desc, file: configEditor.documentPath }
+}
+
+/** 取某个 section 里 provider 的 models 数组（没有返回 null）。 */
+function modelsIn(section, provider) {
+  const route = section?.providers?.[provider]
+  return route && Array.isArray(route.models) ? route.models : null
 }
 
 /** 从 Request 里取查询参数（兼容绝对/相对 URL）。 */
@@ -228,14 +123,11 @@ function queryParamsOf(request) {
   return new URLSearchParams(qIndex >= 0 ? urlText.slice(qIndex + 1) : '')
 }
 
-/* -------------------------------------------------------------------------- */
-/* 面板 / API                                                                   */
-/* -------------------------------------------------------------------------- */
-
 export function apply(ctx, config) {
   const policy = normalizePolicy(config)
-  ctx.inject(['connection'], (scoped) => {
+  ctx.inject(['connection', 'settings', 'configEditor'], (scoped) => {
     const conn = scoped.connection
+    const services = { settings: scoped.settings, configEditor: scoped.configEditor }
 
     /** 读状态：当前模型的 contextWindow 是否等于 onTokens（默认 1M）。 */
     const handleState = async (request) => {
@@ -248,14 +140,9 @@ export function apply(ctx, config) {
           provider = def?.provider ?? ''
           model = def?.model ?? ''
         }
-        const profileDir = resolveProfileDir()
-        if (!profileDir) throw new Error('定位不到 profile 目录（DSH_PROFILE_DIR / DSH_PROFILE 未设置，也没扫到装着本插件的 profile）')
-        const file = patchFileOf(profileDir)
-        const { parseDocument } = await yamlModule()
-        const doc = parseDocument(readFileSync(file, 'utf8'))
-        const entry = llmEntryIndex(doc)
-        const located = entry >= 0 && provider && model ? modelEntryPath(doc, entry, provider, model) : { ok: false }
-        const raw = located.ok ? doc.getIn([...located.base, 'contextWindow']) : undefined
+        const target = llmTarget(services)
+        const modelInfo = provider && model ? modelsIn(target.desc.value, provider)?.find((m) => m?.id === model) : undefined
+        const raw = modelInfo?.contextWindow
         const declared = typeof raw === 'number' ? raw : undefined
         // 勾选语义：显式声明了 onTokens 才算「已勾选 1M」。声明了别的值（如 384000）
         // 显示为未勾选，但 declared 会如实带回，避免 UI 骗人。
@@ -269,8 +156,8 @@ export function apply(ctx, config) {
           declared: declared ?? null,
           onTokens: policy.on,
           offTokens: offTokensFor(policy, provider, model),
-          profile: basename(profileDir),
-          patch: file
+          profile: basename(dirname(target.file)),
+          patch: target.file
         })
       } catch (error) {
         return json({ ok: false, error: reasonOf(error) }, 500)
@@ -291,25 +178,34 @@ export function apply(ctx, config) {
         const enabled = body?.enabled === true
         if (!provider || !model) return json({ ok: false, error: '缺少 provider / model' }, 400)
 
-        const profileDir = resolveProfileDir()
-        if (!profileDir) throw new Error('定位不到 profile 目录（DSH_PROFILE_DIR / DSH_PROFILE 未设置，也没扫到装着本插件的 profile）')
-        const file = patchFileOf(profileDir)
-        if (!existsSync(file)) throw new Error(`profile 补丁文件不存在：${file}`)
-
-        const { parseDocument } = await yamlModule()
-        const doc = parseDocument(readFileSync(file, 'utf8'))
-        const entry = llmEntryIndex(doc)
-        if (entry < 0) return json({ ok: false, error: 'llm-pi-ai 未在 profile 的 cordis.patch.yml 中找到' }, 404)
-        const located = modelEntryPath(doc, entry, provider, model)
-        if (!located.ok) return json({ ok: false, error: located.why }, 404)
+        const target = llmTarget(services)
+        const userModels = modelsIn(target.desc.user, provider)
+        const index = userModels ? userModels.findIndex((m) => m?.id === model) : -1
+        if (index < 0) {
+          return json({ ok: false, error: `模型 "${model}" 未在 llm-pi-ai 的 ${provider}.models 中找到` }, 404)
+        }
 
         const tokens = enabled ? policy.on : offTokensFor(policy, provider, model)
-        doc.setIn([...located.base, 'contextWindow'], tokens)
-        writePatchAtomic(file, doc.toString({ lineWidth: 0 }))
-        console.error(`${TAG} 已写入 contextWindow：${provider} / ${model} -> ${tokens}（${file}）`)
-        return json({ ok: true, provider, model, enabled, tokens, profile: basename(profileDir), patch: file })
+        const nextModels = userModels.map((m, i) => (i === index ? { ...m, contextWindow: tokens } : m))
+        await services.settings.update(
+          target.ns,
+          { providers: { [provider]: { models: nextModels } } },
+          target.desc.revision
+        )
+        console.error(`${TAG} 已写入 contextWindow：${provider} / ${model} -> ${tokens}（${target.file}）`)
+        return json({
+          ok: true,
+          provider,
+          model,
+          enabled,
+          tokens,
+          profile: basename(dirname(target.file)),
+          patch: target.file
+        })
       } catch (error) {
-        return json({ ok: false, error: reasonOf(error) }, 500)
+        const message = reasonOf(error)
+        const status = /未在 llm-pi-ai|未在当前 profile|没有 models/.test(message) ? 404 : 500
+        return json({ ok: false, error: message }, status)
       }
     }
 
@@ -327,8 +223,7 @@ export function apply(ctx, config) {
       }
     }
 
-    const dir = resolveProfileDir()
-    console.error(`${TAG} patch = ${dir ? patchFileOf(dir) : '（profile 目录未定位到）'} · on=${policy.on} off=${policy.off} models=${policy.models.length}`)
+    console.error(`${TAG} 已就绪 · on=${policy.on} off=${policy.off} models=${policy.models.length}`)
   })
 }
 
